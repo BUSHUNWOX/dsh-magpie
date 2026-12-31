@@ -15,7 +15,7 @@ dsh plugin --profile web add dsh-magpie
 首次启用时插件会：
 
 1. 若本机没有 magpie 二进制，从官方 `yetone/magpie-releases` 下载对应平台的终端版（约 135 MB，首次启用要等下载完成），优先用 GitHub release 的 SHA-256 digest 校验后才安装；GitHub API 限流时回退直连下载并在日志里明示未校验；
-2. 以隔离的 home/配置目录（`~/.dsh/magpie-plugin/`）启动 `magpie serve`，默认关闭匿名统计（`DO_NOT_TRACK=1`）和订阅账号发现（`MAGPIE_NO_ACCOUNTS=1`，不读各 Agent 的登录状态）；
+2. 以隔离的 home/配置目录（`~/.dsh/magpie-plugin/`）启动 `magpie serve`，默认关闭匿名统计（`DO_NOT_TRACK=1`）；订阅账号登录默认开启（WorkBuddy 等可直接登录添加），不想让 magpie 读取本机 Agent 登录状态时设 `noAccounts: true`；
 3. 注册 provider 路由 `magpie`，模型列表从网关 `/v1/models` 动态读取。
 
 若 `gatewayUrl` 处已有 magpie 在跑，插件直接用它，不再启动新进程。
