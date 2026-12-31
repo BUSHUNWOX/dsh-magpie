@@ -26,13 +26,14 @@ import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:
 import { constants as fsConstants } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.3'
+const PLUGIN_VERSION = '0.2.4'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -879,6 +880,7 @@ export function apply(ctx, rawConfig) {
               { label: '地址', value: { $: 'data.gatewayUrl' } },
               { label: '供应商', value: { $: 'data.providerCount' } },
               { label: '模型', value: { $: 'data.modelCount' } },
+              { label: '插件版本', value: PLUGIN_VERSION },
             ],
           },
           { type: 'text', text: '添加渠道' },
@@ -929,6 +931,7 @@ export function apply(ctx, rawConfig) {
             type: 'actions',
             items: [
               { label: '刷新', icon: 'refresh', action: 'refresh' },
+              { label: '检查并更新插件', action: 'selfUpdate' },
             ],
           },
           { type: 'text', text: '管理渠道（启用 / 停用 / 删除）' },
@@ -1164,6 +1167,61 @@ export function apply(ctx, rawConfig) {
               push(await snapshot())
             })()
             return { refresh: true, toast: `正在创建路由组 ${name}…` }
+          },
+          selfUpdate: () => {
+            panel.tone = 'info'
+            panel.status = '正在检查插件更新 …'
+            void (async () => {
+              try {
+                const repo = 'BUSHUNWOX/dsh-magpie'
+                const headers = { accept: 'application/vnd.github+json', 'user-agent': `dsh-magpie/${PLUGIN_VERSION}` }
+                const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers, signal: AbortSignal.timeout(15000) })
+                if (!relRes.ok) throw new Error(`GitHub 查询失败 HTTP ${relRes.status}`)
+                const rel = await relRes.json()
+                const tag = String(rel.tag_name || '')
+                const latest = tag.replace(/^v/, '')
+                const newer = (a, b) => {
+                  const pa = a.split('.').map((n) => parseInt(n, 10) || 0)
+                  const pb = b.split('.').map((n) => parseInt(n, 10) || 0)
+                  for (let i = 0; i < 3; i++) { if (pa[i] !== pb[i]) return pa[i] > pb[i] }
+                  return false
+                }
+                if (!latest || !newer(latest, PLUGIN_VERSION)) {
+                  panel.tone = 'good'
+                  panel.status = `已是最新版 v${PLUGIN_VERSION}`
+                  push(await snapshot())
+                  return
+                }
+                const files = ['index.js', 'client.js', 'package.json', 'cordis.patch.yml', 'README.md', 'LICENSE']
+                const contents = {}
+                for (const file of files) {
+                  const res = await fetch(`https://raw.githubusercontent.com/${repo}/${tag}/${file}`, { headers, signal: AbortSignal.timeout(30000) })
+                  if (!res.ok) throw new Error(`下载 ${file} 失败 HTTP ${res.status}`)
+                  contents[file] = await res.text()
+                }
+                const pkg = JSON.parse(contents['package.json'])
+                if (pkg.name !== 'dsh-magpie' || pkg.version !== latest) throw new Error('下载的 package.json 版本与 Release 不一致，已中止')
+                if (!contents['index.js'].includes('dshGo')) throw new Error('下载的 index.js 不完整，已中止')
+                const selfDir = dirname(fileURLToPath(import.meta.url))
+                const backupDir = join(config.stateDir, `backup-${PLUGIN_VERSION}`)
+                await mkdir(backupDir, { recursive: true })
+                for (const file of files) {
+                  try { await writeFile(join(backupDir, file), await readFile(join(selfDir, file))) } catch { /* new file */ }
+                }
+                for (const file of files) {
+                  const tmp = join(selfDir, `.${file}.tmp`)
+                  await writeFile(tmp, contents[file])
+                  await rename(tmp, join(selfDir, file))
+                }
+                panel.tone = 'good'
+                panel.status = `已更新到 v${latest}（旧版备份在 ${backupDir}）。重启 dsh 后生效。`
+              } catch (error) {
+                panel.tone = 'bad'
+                panel.status = `更新失败：${String(error?.message ?? error)}`.slice(0, 2000)
+              }
+              push(await snapshot())
+            })()
+            return { refresh: true, toast: '正在检查更新…' }
           },
           refresh: async () => {
             usageCache = { at: 0, lines: [] }
