@@ -33,7 +33,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.5'
+const PLUGIN_VERSION = '0.2.6'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -766,6 +766,25 @@ export function apply(ctx, rawConfig) {
           return Array.isArray(raw?.groups) ? raw.groups.filter((g) => g && typeof g.id === 'string') : []
         } catch { return [] }
       }
+      const parseUsage = (lines) => {
+        const items = []
+        let section = ''
+        for (const raw of lines) {
+          const line = raw.replace(/\s+/g, ' ').trim()
+          if (!line || line.startsWith('/') || line.includes('magpie-plugin')) continue
+          if (/^(agents|models|accounts|keys|providers)$/i.test(line)) { section = line.toLowerCase(); continue }
+          if (/tokens today/i.test(line)) {
+            items.push({ title: line.replace(/\s*tokens today/i, ' tokens'), subtitle: '今日总量' })
+            continue
+          }
+          if (/^in\s/i.test(line)) { items.push({ title: line, subtitle: '输入 / 输出 / 缓存' }); continue }
+          if (section === 'models') { items.push({ title: line, subtitle: '模型用量' }); continue }
+          if (section === 'accounts') { items.push({ title: line, subtitle: '账号用量' }); continue }
+          if (section === 'agents') continue
+          items.push({ title: line })
+        }
+        return items.slice(0, 12)
+      }
       const snapshot = async () => {
         const up = await sidecar.gatewayUp(2000).catch(() => false)
         const providers = await readProviders()
@@ -795,7 +814,7 @@ export function apply(ctx, rawConfig) {
             subtitle: Array.isArray(g.members) ? g.members.map(String).join(', ') : '',
             trailing: 'group/' + String(g.id),
           })),
-          usage: usage.map((line) => ({ title: line })),
+          usage: parseUsage(usage),
           form: { kind: 'deepseek', name: '', url: '', models: '' },
           manage: { id: '', op: 'on', confirm: '' },
           group: { name: '', models: '', routing: 'order' },
