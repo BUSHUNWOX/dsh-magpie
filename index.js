@@ -33,7 +33,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.4'
+const PLUGIN_VERSION = '0.2.5'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -60,7 +60,7 @@ function normalizeConfig(raw = {}) {
     webProxyPath: `/${String(get('webProxyPath', '/magpie')).replace(/^\/+|\/+$/g, '')}`,
     webEmbedKey: get('webEmbedKey', true) !== false,
     isolateConfig: get('isolateConfig', true) !== false,
-    noAccounts: get('noAccounts', true) !== false,
+    noAccounts: get('noAccounts', false) === true,
     doNotTrack: get('doNotTrack', true) !== false,
     stateDir: String(get('stateDir', join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'magpie-plugin'))),
     startTimeoutMs: Number(get('startTimeoutMs', 180000)) || 180000,

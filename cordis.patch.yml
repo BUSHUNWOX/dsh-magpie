@@ -21,5 +21,5 @@
         webProxyPath: /magpie         # open <dsh origin>/magpie/?k=<web-key>
         webEmbedKey: true             # Settings > Magpie page opens signed in
         isolateConfig: true           # magpie home/config under ~/.dsh/magpie-plugin
-        noAccounts: true              # do not read agents' subscription sign-ins
+        noAccounts: false             # subscription sign-ins on (WorkBuddy etc.); true hides them
         doNotTrack: true              # disable magpie anonymous usage stats
