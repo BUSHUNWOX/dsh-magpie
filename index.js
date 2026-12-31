@@ -32,7 +32,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.1'
+const PLUGIN_VERSION = '0.2.2'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -690,6 +690,306 @@ export function apply(ctx, rawConfig) {
         }
       })
     }
+  }
+  // DSH Go native panel (dshGo manifest, panel id "magpie"): drawn by the app's
+  // own view widgets (view v2 inputs + actions), so Magpie shows up under
+  // 全部功能 › 插件 even when the app's web-island seats fall back to
+  // 「在网页版打开」. It adds a provider through magpie's CLI in the plugin's
+  // isolated config (HOME / XDG_CONFIG_HOME under stateDir) and lists the
+  // providers and the /v1/models catalog. The management page stays in DSH Web.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['dshGo'], (goCtx) => {
+      const dshGo = goCtx.dshGo
+      const PRESETS = [
+        ['deepseek', 'DeepSeek'],
+        ['openai', 'OpenAI'],
+        ['anthropic', 'Anthropic'],
+        ['google', 'Google Gemini'],
+        ['xai', 'xAI'],
+        ['moonshot', 'Kimi (moonshot)'],
+        ['moonshot-cn', 'Kimi China (moonshot-cn)'],
+        ['kimi-code', 'Kimi Code'],
+        ['zhipu', 'Zhipu GLM'],
+        ['zai', 'Z.ai'],
+        ['minimax', 'MiniMax'],
+        ['stepfun', 'StepFun'],
+        ['xiaomi', 'Xiaomi MiMo'],
+        ['longcat', 'LongCat'],
+        ['baidu-qianfan', 'Baidu Qianfan'],
+        ['tencent-cloud', 'Tencent Cloud'],
+        ['custom', '自定义（名称 + 接口地址）'],
+      ]
+      const PRESET_IDS = new Set(PRESETS.map(([id]) => id))
+      const panel = { tone: 'info', status: '就绪' }
+      const subscribers = new Set()
+      const push = (data) => {
+        for (const emit of [...subscribers]) {
+          try { emit(data) } catch { subscribers.delete(emit) }
+        }
+      }
+      const providersFile = join(config.stateDir, 'config', 'magpie', 'providers.json')
+      const readProviders = async () => {
+        try {
+          const raw = JSON.parse(await readFile(providersFile, 'utf8'))
+          return Array.isArray(raw?.providers)
+            ? raw.providers.filter((p) => p && typeof p.id === 'string')
+            : []
+        } catch { return [] }
+      }
+      const fetchModels = async () => {
+        try {
+          const res = await fetch(`${config.gatewayUrl}/v1/models`, {
+            headers: sidecar.headers(),
+            signal: AbortSignal.timeout(4000),
+          })
+          if (!res.ok) return []
+          const body = await res.json()
+          const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : []
+          return rows.filter((row) => row && typeof row.id === 'string')
+        } catch { return [] }
+      }
+      const snapshot = async () => {
+        const up = await sidecar.gatewayUp(2000).catch(() => false)
+        const providers = await readProviders()
+        const models = up ? await fetchModels() : []
+        return {
+          tone: panel.tone,
+          status: panel.status,
+          gateway: up ? '在线' : '未就绪',
+          gatewayUrl: config.gatewayUrl,
+          providerCount: String(providers.length),
+          modelCount: up ? String(models.length) : '—',
+          providers: providers.slice(0, 12).map((p) => ({
+            title: String(p.name || p.id),
+            subtitle: [p.preset ? '预设' : '自定义', typeof p.chat === 'string' ? p.chat : ''].filter(Boolean).join(' · '),
+            trailing: String(p.id),
+          })),
+          models: models.slice(0, 30).map((row) => ({
+            title: String(row.id),
+            ...(typeof row.owned_by === 'string' && row.owned_by ? { subtitle: row.owned_by } : {}),
+          })),
+          // Inputs keep their own drafts in the app; this only seeds the select.
+          // The API key is deliberately absent: it never travels back to the app.
+          form: { kind: 'deepseek', name: '', url: '', models: '' },
+        }
+      }
+      const cliBinary = async () => {
+        if (config.binaryPath && (await exists(config.binaryPath))) return config.binaryPath
+        const local = join(config.stateDir, 'bin', process.platform === 'win32' ? 'magpie.exe' : 'magpie')
+        if (await exists(local)) return local
+        return 'magpie'
+      }
+      const cliEnv = () => {
+        const home = join(config.stateDir, 'home')
+        const cfgHome = join(config.stateDir, 'config')
+        return {
+          ...process.env,
+          HOME: home,
+          XDG_CONFIG_HOME: cfgHome,
+          APPDATA: cfgHome,
+          LOCALAPPDATA: cfgHome,
+          USERPROFILE: home,
+          MAGPIE_NO_ACCOUNTS: '1',
+          DO_NOT_TRACK: '1',
+        }
+      }
+      const runCli = (binary, args, timeoutMs = 60000) => new Promise((resolve) => {
+        let stdout = ''
+        let stderr = ''
+        let settled = false
+        let child
+        let timer
+        const done = (code) => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeout(timer)
+          resolve({ code, stdout, stderr })
+        }
+        try {
+          child = spawn(binary, args, { env: cliEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+        } catch (error) {
+          resolve({ code: -1, stdout, stderr: String(error?.message ?? error) })
+          return
+        }
+        timer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch { /* already gone */ }
+          done(-2)
+        }, timeoutMs)
+        timer.unref?.()
+        child.stdout?.on('data', (chunk) => { if (stdout.length < 20000) stdout += String(chunk) })
+        child.stderr?.on('data', (chunk) => { if (stderr.length < 20000) stderr += String(chunk) })
+        child.on('error', (error) => { stderr += (stderr ? '\n' : '') + String(error?.message ?? error); done(-1) })
+        child.on('close', (code) => done(typeof code === 'number' ? code : -1))
+      })
+      const tidy = (text) => String(text ?? '').replace(/\u001b\[[0-9;]*m/g, '').trim()
+      const scrub = (text, secret) => {
+        let out = String(text ?? '')
+        if (secret && secret.length >= 3) out = out.split(secret).join('***')
+        return out
+      }
+      const readForm = (event) => {
+        const values = event && event.value && typeof event.value === 'object' && event.value.values
+          ? event.value.values
+          : {}
+        const pick = (name) => (typeof values[name] === 'string' ? values[name] : '').trim()
+        return {
+          kind: pick('data.form.kind'),
+          key: pick('data.form.key'),
+          name: pick('data.form.name'),
+          url: pick('data.form.url'),
+          models: pick('data.form.models'),
+        }
+      }
+      const view = () => ({
+        v: 2,
+        type: 'stack',
+        children: [
+          { type: 'callout', tone: { $: 'data.tone' }, text: { $: 'data.status' } },
+          {
+            type: 'keyValue',
+            items: [
+              { label: '网关', value: { $: 'data.gateway' } },
+              { label: '地址', value: { $: 'data.gatewayUrl' } },
+              { label: '供应商', value: { $: 'data.providerCount' } },
+              { label: '模型', value: { $: 'data.modelCount' } },
+            ],
+          },
+          { type: 'text', text: '添加渠道' },
+          {
+            type: 'form',
+            submit: 'addProvider',
+            submitLabel: '添加并刷新',
+            children: [
+              {
+                type: 'select',
+                label: '渠道类型',
+                bind: 'data.form.kind',
+                options: PRESETS.map(([value, label]) => ({ label, value })),
+                required: true,
+              },
+              {
+                type: 'textField',
+                label: '自定义名称（选「自定义」时必填）',
+                bind: 'data.form.name',
+                placeholder: '例如 my-gateway',
+                maxLength: 64,
+              },
+              {
+                type: 'textField',
+                label: '接口地址（选「自定义」时必填）',
+                bind: 'data.form.url',
+                placeholder: 'https://api.example.com/v1',
+                maxLength: 500,
+              },
+              {
+                type: 'textField',
+                label: 'API Key',
+                bind: 'data.form.key',
+                placeholder: 'sk-…',
+                maxLength: 500,
+                required: true,
+              },
+              {
+                type: 'textField',
+                label: '模型列表（自定义可选，逗号分隔）',
+                bind: 'data.form.models',
+                placeholder: 'model-a,model-b',
+                maxLength: 1000,
+              },
+            ],
+          },
+          {
+            type: 'actions',
+            items: [
+              { label: '刷新', icon: 'refresh', action: 'refresh' },
+            ],
+          },
+          { type: 'text', text: '已添加的供应商' },
+          { type: 'list', items: { $: 'data.providers' } },
+          { type: 'text', text: '可用模型（/v1/models）' },
+          { type: 'list', items: { $: 'data.models' } },
+        ],
+      })
+      dshGo.panel('magpie', {
+        view,
+        data: (_scope, emit) => {
+          subscribers.add(emit)
+          let stopped = false
+          let busy = false
+          let timer
+          const tick = async () => {
+            if (stopped || busy) return
+            busy = true
+            try {
+              const data = await snapshot()
+              if (!stopped) emit(data)
+            } catch { /* leave the last snapshot on screen */ }
+            finally { busy = false }
+          }
+          void tick()
+          timer = setInterval(tick, 15000)
+          timer.unref?.()
+          return () => {
+            stopped = true
+            clearInterval(timer)
+            subscribers.delete(emit)
+          }
+        },
+        actions: {
+          addProvider: (_scope, event) => {
+            const f = readForm(event)
+            const fail = (message) => {
+              panel.tone = 'bad'
+              panel.status = message
+              return { patch: { form: { key: '' } }, refresh: true, toast: '添加失败' }
+            }
+            if (!f.kind || !PRESET_IDS.has(f.kind)) return fail('请选择渠道类型')
+            if (!f.key) return fail('请填写 API Key')
+            const args = []
+            let label
+            if (f.kind === 'custom') {
+              if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(f.name)) {
+                return fail('自定义渠道的名称需为字母、数字、. _ - 组成（最多 64 字符）')
+              }
+              if (!/^https?:\/\//i.test(f.url)) return fail('自定义渠道需要以 http(s):// 开头的接口地址')
+              const models = f.models.split(/[\s,]+/).filter(Boolean).join(',')
+              args.push('provider', 'add', f.name, `url=${f.url}`, `key=${f.key}`)
+              if (models) args.push(`models=${models}`)
+              label = f.name
+            } else {
+              args.push('provider', 'add', f.kind, f.key)
+              label = f.kind
+            }
+            panel.tone = 'info'
+            panel.status = `正在添加 ${label} …`
+            void (async () => {
+              try {
+                const binary = await cliBinary()
+                const result = await runCli(binary, args)
+                const out = scrub(tidy(result.stdout), f.key)
+                const err = scrub(tidy(result.stderr), f.key)
+                if (result.code === 0) {
+                  const lines = [...out.split('\n'), ...err.split('\n')].map((l) => l.trim()).filter(Boolean)
+                  const okLine = lines.find((l) => l.startsWith('✓')) || lines[0] || `已添加 ${label}`
+                  const warnings = lines.filter((l) => l.startsWith('!'))
+                  panel.tone = warnings.length ? 'warn' : 'good'
+                  panel.status = [okLine, ...warnings].join('\n').slice(0, 1500)
+                } else {
+                  panel.tone = 'bad'
+                  panel.status = (err || out || `magpie 退出码 ${result.code}`).slice(0, 4000)
+                }
+              } catch (error) {
+                panel.tone = 'bad'
+                panel.status = scrub(String(error?.message ?? error), f.key).slice(0, 4000)
+              }
+              push(await snapshot())
+            })()
+            return { patch: { form: { key: '' } }, refresh: true, toast: `正在添加 ${label}…` }
+          },
+          refresh: async () => ({ refresh: true, toast: 'Magpie 状态已刷新' }),
+        },
+      })
+    })
   }
   ctx.effect(() => () => sidecar.dispose())
 }

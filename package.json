@@ -9,6 +9,28 @@
       "platform": "web"
     }
   },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "Magpie",
+      "en": "Magpie"
+    },
+    "icon": "globe",
+    "contributes": {
+      "panels": [
+        {
+          "id": "magpie",
+          "title": "Magpie",
+          "icon": "globe",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ]
+        }
+      ]
+    }
+  },
   "engines": {
     "dsh": ">=0.2.0",
     "node": ">=20"
@@ -44,5 +66,5 @@
     "test": "node --test test/mock.test.mjs"
   },
   "type": "module",
-  "version": "0.2.1"
+  "version": "0.2.2"
 }
