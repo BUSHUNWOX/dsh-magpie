@@ -1,0 +1,594 @@
+/**
+ * dsh-magpie — run yetone/magpie as a managed sidecar inside DeepSeek
+ * Harness and expose its gateway as the `magpie` model provider.
+ *
+ * Zero dependencies, no build step. The plugin:
+ *   1. downloads the official magpie terminal build for this platform
+ *      (SHA-256 verified against the GitHub release digest) when no
+ *      magpie binary is configured or found on PATH;
+ *   2. spawns `magpie serve` with an isolated config/home directory,
+ *      telemetry off and subscription-account discovery off by default;
+ *   3. registers an LLM adapter for provider route `magpie` speaking
+ *      OpenAI Chat Completions to the magpie gateway, with the model
+ *      catalog read live from `GET /v1/models`.
+ *
+ * If a magpie gateway is already answering at `gatewayUrl`, the plugin
+ * uses it as-is and spawns nothing. Point `gatewayUrl` at a remote
+ * magpie (with `apiKey` set to a gateway key) for connector-only mode.
+ *
+ * @module dsh-magpie
+ */
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { createWriteStream } from 'node:fs'
+import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { Readable } from 'node:stream'
+
+export const name = 'magpie'
+export const inject = ['llm']
+
+const PLUGIN_VERSION = '0.1.0'
+const RELEASES_REPO = 'yetone/magpie-releases'
+
+function unwrap(value) {
+  if (value && typeof value === 'object' && typeof value.get === 'function') return value.get()
+  return value
+}
+
+function normalizeConfig(raw = {}) {
+  const get = (key, fallback) => {
+    const value = unwrap(raw?.[key])
+    return value === undefined || value === null || value === '' ? fallback : value
+  }
+  const gatewayUrl = String(get('gatewayUrl', 'http://127.0.0.1:3425')).replace(/\/+$/, '')
+  return {
+    gatewayUrl,
+    apiKey: String(get('apiKey', process.env.MAGPIE_GATEWAY_KEY || 'magpie-dsh')),
+    autostart: get('autostart', true) !== false,
+    autoDownload: get('autoDownload', true) !== false,
+    magpieVersion: String(get('magpieVersion', 'latest')),
+    binaryPath: String(get('binaryPath', '')),
+    web: get('web', true) !== false,
+    webPort: Number(get('webPort', 3430)) || 3430,
+    isolateConfig: get('isolateConfig', true) !== false,
+    noAccounts: get('noAccounts', true) !== false,
+    doNotTrack: get('doNotTrack', true) !== false,
+    stateDir: String(get('stateDir', join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'magpie-plugin'))),
+    startTimeoutMs: Number(get('startTimeoutMs', 180000)) || 180000,
+  }
+}
+
+function isLoopback(url) {
+  try {
+    const { hostname } = new URL(url)
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1'
+  } catch {
+    return false
+  }
+}
+
+async function exists(path) {
+  try {
+    await access(path, fsConstants.F_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function findOnPath(command) {
+  const names = process.platform === 'win32' ? [`${command}.exe`, command] : [command]
+  for (const dir of (process.env.PATH || '').split(delimiter).filter(Boolean)) {
+    for (const candidate of names) {
+      const full = join(dir, candidate)
+      if (await exists(full)) return full
+    }
+  }
+  return ''
+}
+
+function assetNames() {
+  const os = { linux: 'linux', darwin: 'darwin', win32: 'windows' }[process.platform]
+  const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch]
+  if (!os || !arch) return []
+  const base = `magpie-cli-${os}-${arch}`
+  return process.platform === 'win32' ? [`${base}.exe`, base] : [base]
+}
+
+class MagpieSidecar {
+  constructor(ctx, config) {
+    this.ctx = ctx
+    this.config = config
+    this.child = null
+    this.disposed = false
+    this.restarts = 0
+    this.readyPromise = null
+    this.log = ctx.logger ?? console
+  }
+
+  headers() {
+    return {
+      authorization: `Bearer ${this.config.apiKey}`,
+      'user-agent': `deepseek-harness (dsh-magpie/${PLUGIN_VERSION})`,
+    }
+  }
+
+  async gatewayUp(timeoutMs = 2000) {
+    try {
+      const res = await fetch(`${this.config.gatewayUrl}/v1/models`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
+  /** Ensure the gateway answers; resolves true when it does. */
+  ensure() {
+    if (!this.readyPromise) {
+      this.readyPromise = this.#ensure().catch((error) => {
+        this.readyPromise = null
+        throw error
+      })
+    }
+    return this.readyPromise
+  }
+
+  async #ensure() {
+    if (await this.gatewayUp()) return true
+    if (!this.config.autostart || !isLoopback(this.config.gatewayUrl)) return false
+    const binary = await this.#resolveBinary()
+    if (!binary) return false
+    await this.#spawn(binary)
+    const deadline = Date.now() + this.config.startTimeoutMs
+    while (Date.now() < deadline) {
+      if (this.disposed) return false
+      if (await this.gatewayUp()) {
+        this.log.info?.(`[dsh-magpie] gateway ready at ${this.config.gatewayUrl}`)
+        return true
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    this.log.warn?.('[dsh-magpie] gateway did not come up before the start timeout')
+    return false
+  }
+
+  async #resolveBinary() {
+    const { config } = this
+    if (config.binaryPath) {
+      if (await exists(config.binaryPath)) return config.binaryPath
+      this.log.warn?.(`[dsh-magpie] configured binaryPath does not exist: ${config.binaryPath}`)
+      return ''
+    }
+    const local = join(config.stateDir, 'bin', process.platform === 'win32' ? 'magpie.exe' : 'magpie')
+    if (await exists(local)) return local
+    const onPath = await findOnPath('magpie')
+    if (onPath) return onPath
+    if (!config.autoDownload) {
+      this.log.warn?.('[dsh-magpie] no magpie binary found and autoDownload is off')
+      return ''
+    }
+    return this.#download(local)
+  }
+
+  async #download(destination) {
+    const names = assetNames()
+    if (names.length === 0) {
+      this.log.warn?.(`[dsh-magpie] no magpie terminal build for ${process.platform}/${process.arch}; set gatewayUrl to a remote magpie`)
+      return ''
+    }
+    const { magpieVersion } = this.config
+    this.log.info?.(`[dsh-magpie] downloading magpie (${magpieVersion}) for ${process.platform}/${process.arch}…`)
+    // Prefer the GitHub API: it carries the asset SHA-256 digest. The
+    // unauthenticated API is rate-limited per IP, so fall back to the
+    // direct release download URL (no digest) when lookup fails.
+    let asset = null
+    let tag = magpieVersion
+    try {
+      const api = magpieVersion === 'latest'
+        ? `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`
+        : `https://api.github.com/repos/${RELEASES_REPO}/releases/tags/${encodeURIComponent(magpieVersion)}`
+      const metaRes = await fetch(api, { headers: { accept: 'application/vnd.github+json', 'user-agent': `dsh-magpie/${PLUGIN_VERSION}` } })
+      if (!metaRes.ok) throw new Error(`HTTP ${metaRes.status}`)
+      const release = await metaRes.json()
+      tag = release.tag_name || tag
+      asset = (release.assets || []).find((a) => names.includes(a.name)) || null
+      if (!asset) throw new Error(`release ${tag} has no asset named ${names.join(' or ')}`)
+    } catch (error) {
+      this.log.warn?.(`[dsh-magpie] release lookup failed (${error.message}); falling back to direct download without digest verification`)
+      const base = magpieVersion === 'latest'
+        ? `https://github.com/${RELEASES_REPO}/releases/latest/download`
+        : `https://github.com/${RELEASES_REPO}/releases/download/${encodeURIComponent(magpieVersion)}`
+      asset = { name: names[0], browser_download_url: `${base}/${names[0]}`, digest: '' }
+    }
+    const res = await fetch(asset.browser_download_url, { headers: { 'user-agent': `dsh-magpie/${PLUGIN_VERSION}` } })
+    if (!res.ok || !res.body) throw new Error(`magpie download failed: HTTP ${res.status}`)
+    await mkdir(dirname(destination), { recursive: true })
+    const tmp = `${destination}.download-${process.pid}`
+    const hash = createHash('sha256')
+    const counter = new TransformStream({
+      transform(chunk, controller) {
+        hash.update(chunk)
+        controller.enqueue(chunk)
+      },
+    })
+    try {
+      await pipeline(Readable.fromWeb(res.body.pipeThrough(counter)), createWriteStream(tmp, { mode: 0o755 }))
+    } catch (error) {
+      await unlink(tmp).catch(() => {})
+      throw error
+    }
+    const digest = typeof asset.digest === 'string' && asset.digest.startsWith('sha256:') ? asset.digest.slice(7) : ''
+    if (digest && hash.digest('hex') !== digest) {
+      await unlink(tmp).catch(() => {})
+      throw new Error('magpie download failed SHA-256 verification against the GitHub release digest; not installing it')
+    }
+    if (!digest) this.log.warn?.('[dsh-magpie] release asset carried no SHA-256 digest; installed without verification')
+    await chmod(tmp, 0o755).catch(() => {})
+    await rename(tmp, destination)
+    this.log.info?.(`[dsh-magpie] magpie ${tag} installed to ${destination}`)
+    return destination
+  }
+
+  async #webKey() {
+    const path = join(this.config.stateDir, 'web-key')
+    try {
+      const existing = (await readFile(path, 'utf8')).trim()
+      if (existing.length >= 16) return existing
+    } catch { /* first run */ }
+    const key = randomBytes(24).toString('hex')
+    await mkdir(this.config.stateDir, { recursive: true })
+    await writeFile(path, key, { mode: 0o600 })
+    return key
+  }
+
+  async #spawn(binary) {
+    if (this.child) return
+    const { config } = this
+    const env = { ...process.env }
+    if (config.doNotTrack) env.DO_NOT_TRACK = '1'
+    if (config.noAccounts) env.MAGPIE_NO_ACCOUNTS = '1'
+    if (config.isolateConfig) {
+      const home = join(config.stateDir, 'home')
+      const configHome = join(config.stateDir, 'config')
+      await mkdir(home, { recursive: true })
+      await mkdir(configHome, { recursive: true })
+      env.HOME = home
+      env.XDG_CONFIG_HOME = configHome
+      env.APPDATA = configHome
+      env.LOCALAPPDATA = configHome
+      env.USERPROFILE = home
+    }
+    const args = ['serve']
+    if (config.web) {
+      env.MAGPIE_WEB_KEY = await this.#webKey()
+      args.push(`--web=127.0.0.1:${config.webPort}`)
+      this.log.info?.(`[dsh-magpie] management page: http://127.0.0.1:${config.webPort}/?k=${env.MAGPIE_WEB_KEY}`)
+    }
+    const child = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    this.child = child
+    const forward = (stream) => {
+      let buffer = ''
+      stream.setEncoding('utf8')
+      stream.on('data', (chunk) => {
+        buffer += chunk
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+        for (const line of lines) if (line.trim()) this.log.info?.(`[magpie] ${line}`)
+      })
+    }
+    forward(child.stdout)
+    forward(child.stderr)
+    child.on('error', (error) => this.log.warn?.(`[dsh-magpie] magpie failed to start: ${error.message}`))
+    child.on('exit', (code, signal) => {
+      if (this.child === child) this.child = null
+      this.readyPromise = null
+      if (this.disposed) return
+      this.log.warn?.(`[dsh-magpie] magpie exited (code=${code} signal=${signal})`)
+      if (this.restarts < 3) {
+        this.restarts += 1
+        setTimeout(() => { if (!this.disposed) this.ensure().catch(() => {}) }, 2000 * this.restarts).unref?.()
+      }
+    })
+  }
+
+  dispose() {
+    this.disposed = true
+    const child = this.child
+    this.child = null
+    if (!child) return
+    child.kill('SIGTERM')
+    setTimeout(() => { try { child.kill('SIGKILL') } catch { /* already gone */ } }, 5000).unref?.()
+  }
+}
+
+function textOf(blocks) {
+  return (blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('')
+}
+
+async function toOpenAiMessages(ctx, options) {
+  const messages = []
+  if (options.system) messages.push({ role: 'system', content: options.system })
+  for (const message of options.messages || []) {
+    const blocks = message.content || []
+    if (message.role === 'system' || message.role === 'developer') {
+      const text = textOf(blocks)
+      if (text) messages.push({ role: 'system', content: text })
+    } else if (message.role === 'user') {
+      const parts = []
+      for (const block of blocks) {
+        if (block.type === 'text') {
+          if (block.text) parts.push({ type: 'text', text: block.text })
+        } else if (block.type === 'image' && block.offloaded !== true) {
+          const url = await imageDataUrl(ctx, block, options.signal)
+          parts.push(url
+            ? { type: 'image_url', image_url: { url } }
+            : { type: 'text', text: '[image attachment omitted: could not be read]' })
+        } else if (block.type === 'file') {
+          parts.push({ type: 'text', text: `[file attachment: ${block.attachment?.name || 'unnamed'}]` })
+        }
+      }
+      const onlyText = parts.every((p) => p.type === 'text')
+      messages.push({ role: 'user', content: onlyText ? parts.map((p) => p.text).join('') : parts })
+    } else if (message.role === 'assistant') {
+      const entry = { role: 'assistant', content: textOf(blocks) || null }
+      const reasoning = blocks.filter((b) => b.type === 'reasoning').map((b) => b.text).join('')
+      if (reasoning) entry.reasoning_content = reasoning
+      const toolCalls = blocks.filter((b) => b.type === 'tool-call').map((b) => ({
+        id: b.id,
+        type: 'function',
+        function: { name: b.name, arguments: b.arguments || '{}' },
+      }))
+      if (toolCalls.length) entry.tool_calls = toolCalls
+      messages.push(entry)
+    } else if (message.role === 'tool') {
+      messages.push({ role: 'tool', tool_call_id: message.toolCallId, content: textOf(blocks) })
+    }
+  }
+  return messages
+}
+
+async function imageDataUrl(ctx, block, signal) {
+  try {
+    const attachments = ctx.get?.('attachments')
+    if (!attachments?.readImageRequest) return ''
+    const ref = block.attachment
+    const image = await attachments.readImageRequest(ref, { width: ref.width, height: ref.height, maxBytes: ref.bytes }, signal)
+    return `data:${image.mediaType};base64,${Buffer.from(image.data).toString('base64')}`
+  } catch {
+    return ''
+  }
+}
+
+class MagpieAdapter {
+  constructor(ctx, config, sidecar) {
+    this.ctx = ctx
+    this.config = config
+    this.sidecar = sidecar
+    this.catalog = []
+    this.catalogAt = 0
+  }
+
+  providerInfo(provider) {
+    return { id: provider, name: 'Magpie' }
+  }
+
+  providerRetryPolicy() {
+    return undefined
+  }
+
+  async #fetchCatalog(signal) {
+    const res = await fetch(`${this.config.gatewayUrl}/v1/models`, {
+      headers: this.sidecar.headers(),
+      signal,
+    })
+    if (!res.ok) throw new Error(`magpie /v1/models answered HTTP ${res.status}`)
+    const body = await res.json()
+    const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : []
+    this.catalog = rows.filter((row) => row && typeof row.id === 'string')
+    this.catalogAt = Date.now()
+    return this.catalog
+  }
+
+  async listModels(provider) {
+    try {
+      if (Date.now() - this.catalogAt > 30000) {
+        const ready = await Promise.race([
+          this.sidecar.ensure(),
+          new Promise((resolve) => setTimeout(() => resolve(false), this.config.startTimeoutMs).unref?.()),
+        ])
+        if (ready) await this.#fetchCatalog(AbortSignal.timeout(10000))
+      }
+    } catch (error) {
+      this.ctx.logger?.warn?.(`[dsh-magpie] model list unavailable: ${error.message}`)
+    }
+    return this.catalog.map((row) => ({
+      provider,
+      id: row.id,
+      name: row.name || row.display_name || row.id,
+      inputModalities: Array.isArray(row.input_modalities) && row.input_modalities.includes('image')
+        ? ['text', 'image']
+        : ['text', 'image'],
+    }))
+  }
+
+  async resolveModel(provider, model) {
+    let row = this.catalog.find((entry) => entry.id === model)
+    if (!row && Date.now() - this.catalogAt > 30000) {
+      try {
+        if (await this.sidecar.ensure()) row = (await this.#fetchCatalog(AbortSignal.timeout(10000))).find((entry) => entry.id === model)
+      } catch { /* fall through to defaults */ }
+    }
+    const contextWindow = row?.context_length || row?.contextWindow || row?.max_context_tokens || 262144
+    const resolved = {
+      provider,
+      id: model,
+      name: row?.name || row?.display_name || model,
+      inputModalities: ['text', 'image'],
+      context: { contextWindow },
+    }
+    const maxTokens = row?.max_output_tokens || row?.maxTokens
+    if (maxTokens) resolved.defaultMaxTokens = maxTokens
+    return resolved
+  }
+
+  async *stream(options) {
+    const ready = await this.sidecar.ensure()
+    if (!ready && !(await this.sidecar.gatewayUp())) {
+      throw new Error(
+        `magpie gateway is not reachable at ${this.config.gatewayUrl}. `
+        + 'Install magpie on this host, enable autostart/autoDownload, or point gatewayUrl at a running magpie.',
+      )
+    }
+    const body = {
+      model: options.model,
+      messages: await toOpenAiMessages(this.ctx, options),
+      stream: true,
+      stream_options: { include_usage: true },
+    }
+    if (options.tools?.length) {
+      body.tools = options.tools.map((tool) => ({
+        type: 'function',
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+      }))
+    }
+    if (options.temperature !== undefined) body.temperature = options.temperature
+    if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens
+    if (options.stop?.length) body.stop = options.stop
+    if (options.reasoningEffort && options.reasoningEffort !== 'off') body.reasoning_effort = options.reasoningEffort
+
+    const res = await fetch(`${this.config.gatewayUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { ...this.sidecar.headers(), 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: options.signal,
+    })
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => '')
+      throw new Error(`magpie gateway answered HTTP ${res.status}: ${detail.slice(0, 500)}`)
+    }
+
+    const blocks = new Map() // key -> {index, type, text, id, name, arguments}
+    let nextIndex = 0
+    const open = (key, blockType, extra = {}) => {
+      let block = blocks.get(key)
+      if (!block) {
+        block = { index: nextIndex++, type: blockType, text: '', arguments: '', ...extra }
+        blocks.set(key, block)
+        return { block, started: { type: 'block-start', index: block.index, blockType } }
+      }
+      return { block, started: null }
+    }
+    let finishReason = 'stop'
+    let usage = null
+
+    const handle = function* (chunk) {
+      const choice = chunk.choices?.[0]
+      if (chunk.usage) {
+        usage = {
+          inputTokens: Math.max(0, (chunk.usage.prompt_tokens || 0) - (chunk.usage.prompt_tokens_details?.cached_tokens || 0)),
+          outputTokens: chunk.usage.completion_tokens || 0,
+          ...(chunk.usage.total_tokens ? { totalTokens: chunk.usage.total_tokens } : {}),
+          ...(chunk.usage.prompt_tokens_details?.cached_tokens
+            ? { cacheReadTokens: chunk.usage.prompt_tokens_details.cached_tokens }
+            : {}),
+          ...(chunk.usage.completion_tokens_details?.reasoning_tokens
+            ? { reasoningTokens: chunk.usage.completion_tokens_details.reasoning_tokens }
+            : {}),
+        }
+      }
+      if (!choice) return
+      const delta = choice.delta || {}
+      const reasoning = delta.reasoning_content ?? delta.reasoning
+      if (reasoning) {
+        const { block, started } = open('reasoning', 'reasoning')
+        if (started) yield started
+        block.text += reasoning
+        yield { type: 'reasoning-delta', index: block.index, text: reasoning }
+      }
+      if (delta.content) {
+        const { block, started } = open('text', 'text')
+        if (started) yield started
+        block.text += delta.content
+        yield { type: 'text-delta', index: block.index, text: delta.content }
+      }
+      for (const call of delta.tool_calls || []) {
+        const key = `tool:${call.index ?? 0}`
+        const { block, started } = open(key, 'tool-call', { id: call.id || `call_${call.index ?? 0}`, name: '' })
+        if (started) yield started
+        if (call.id) block.id = call.id
+        const nameDelta = call.function?.name || ''
+        if (nameDelta) block.name += nameDelta
+        const argsDelta = call.function?.arguments || ''
+        if (argsDelta) block.arguments += argsDelta
+        yield {
+          type: 'tool-call-delta',
+          index: block.index,
+          id: block.id,
+          ...(nameDelta ? { name: nameDelta } : {}),
+          argumentsDelta: argsDelta,
+        }
+      }
+      if (choice.finish_reason) finishReason = choice.finish_reason
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let boundary
+      while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+        const event = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        for (const line of event.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+          const data = trimmed.slice(5).trim()
+          if (!data || data === '[DONE]') continue
+          yield* handle(JSON.parse(data))
+        }
+      }
+    }
+
+    for (const block of [...blocks.values()].sort((a, b) => a.index - b.index)) {
+      const assembled = block.type === 'tool-call'
+        ? { type: 'tool-call', id: block.id, name: block.name, arguments: block.arguments || '{}' }
+        : { type: block.type, text: block.text }
+      yield { type: 'block-end', index: block.index, block: assembled }
+    }
+    if (usage) yield { type: 'usage', usage }
+    const kind = finishReason === 'tool_calls'
+      ? 'tool-calls'
+      : finishReason === 'length'
+        ? 'max-tokens'
+        : 'stop'
+    yield { type: 'finish', reason: { kind } }
+  }
+}
+
+export function apply(ctx, rawConfig) {
+  const config = normalizeConfig(rawConfig)
+  const sidecar = new MagpieSidecar(ctx, config)
+  const adapter = new MagpieAdapter(ctx, config, sidecar)
+  try {
+    ctx.llm.registerAdapter(['magpie'], adapter)
+    ctx.logger?.info?.(`[dsh-magpie] provider "magpie" registered (gateway ${config.gatewayUrl})`)
+  } catch (error) {
+    ctx.logger?.warn?.(`[dsh-magpie] could not register provider "magpie" (already wired?): ${error.message}`)
+  }
+  if (config.autostart && isLoopback(config.gatewayUrl)) {
+    sidecar.ensure().catch((error) => ctx.logger?.warn?.(`[dsh-magpie] sidecar start failed: ${error.message}`))
+  }
+  ctx.effect(() => () => sidecar.dispose())
+}
+
+export default { name, inject, apply }

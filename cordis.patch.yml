@@ -1,0 +1,22 @@
+# dsh-magpie bundle patch: inserts the magpie sidecar/provider plugin.
+# Override any config field from your profile cordis.patch.yml by
+# addressing this row by id (`magpie`); a patch replaces the whole
+# config, so restate every field you keep.
+- insert:
+    - id: magpie
+      name: dsh-magpie
+      config:
+        # Gateway the provider talks to. Loopback = managed sidecar on
+        # this host; a remote URL = connector-only mode (set apiKey to
+        # a magpie gateway key).
+        gatewayUrl: http://127.0.0.1:3425
+        # apiKey: magpie-dsh          # default; or MAGPIE_GATEWAY_KEY env
+        autostart: true               # spawn `magpie serve` if gateway is down
+        autoDownload: true            # fetch official terminal build if missing
+        magpieVersion: latest         # or a pinned tag, e.g. v0.1.8100
+        # binaryPath: /usr/local/bin/magpie
+        web: true                     # serve magpie management page too
+        webPort: 3430
+        isolateConfig: true           # magpie home/config under ~/.dsh/magpie-plugin
+        noAccounts: true              # do not read agents' subscription sign-ins
+        doNotTrack: true              # disable magpie anonymous usage stats

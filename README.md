@@ -1,0 +1,56 @@
+# dsh-magpie
+
+把 [yetone/magpie](https://github.com/yetone/magpie) 做成 DeepSeek Harness（dsh）插件：插件在 dsh 所在主机上托管 magpie 网关进程，并把 magpie 的模型池注册为 dsh 的 **Magpie** provider。订阅账号、API Key 供应商、路由组（额度用完自动切换）都在 magpie 管理页里配，dsh 模型选择器里直接选 `provider/model` 或 `group/xxx`。
+
+零依赖、无构建步骤。适合云端/桌面 dsh（Linux、macOS、Windows）；手机端请用 magpie 客户端，或把 `gatewayUrl` 指向云端 magpie 走连接器模式。
+
+## 安装
+
+在 dsh 插件页「添加插件」里输入 GitHub 仓库地址或 npm 包名 `dsh-magpie`，安装并启用。命令行等价：
+
+```sh
+dsh plugin --profile web add dsh-magpie
+```
+
+首次启用时插件会：
+
+1. 若本机没有 magpie 二进制，从官方 `yetone/magpie-releases` 下载对应平台的终端版（约 135 MB，首次启用要等下载完成），优先用 GitHub release 的 SHA-256 digest 校验后才安装；GitHub API 限流时回退直连下载并在日志里明示未校验；
+2. 以隔离的 home/配置目录（`~/.dsh/magpie-plugin/`）启动 `magpie serve`，默认关闭匿名统计（`DO_NOT_TRACK=1`）和订阅账号发现（`MAGPIE_NO_ACCOUNTS=1`，不读各 Agent 的登录状态）；
+3. 注册 provider 路由 `magpie`，模型列表从网关 `/v1/models` 动态读取。
+
+若 `gatewayUrl` 处已有 magpie 在跑，插件直接用它，不再启动新进程。
+
+## 配置供应商
+
+打开 magpie 管理页（默认 `http://127.0.0.1:3430/?k=<key>`，完整链接在 dsh 日志里，key 存在 `~/.dsh/magpie-plugin/web-key`），在 Providers 里添加供应商/订阅、建路由组。回到 dsh，新会话的模型选择器里选 Magpie 下的模型即可。
+
+云端 dsh 的管理页只绑 `127.0.0.1`，从外面访问请走 SSH 隧道或你自己的反向代理，不要直接暴露公网。
+
+## 配置项
+
+在 profile 的 `cordis.patch.yml` 里按 id `magpie` 覆盖（patch 是整份替换 config，保留的字段要重述）：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `gatewayUrl` | `http://127.0.0.1:3425` | 网关地址；远程 URL = 连接器模式，不启动本地进程 |
+| `apiKey` | `magpie-dsh` 或 `MAGPIE_GATEWAY_KEY` 环境变量 | 网关 key；远程模式填 magpie 的 gateway key |
+| `autostart` | `true` | 网关没在跑时启动 `magpie serve` |
+| `autoDownload` | `true` | 缺二进制时自动下载官方终端版（校验 SHA-256） |
+| `magpieVersion` | `latest` | 或锁定 tag，如 `v0.1.8100` |
+| `binaryPath` | 空 | 指定已有 magpie 二进制路径 |
+| `web` / `webPort` | `true` / `3430` | 是否同时提供 magpie 管理页 |
+| `isolateConfig` | `true` | magpie 的 home/配置隔离在插件状态目录，不碰各 Agent 配置 |
+| `noAccounts` | `true` | 不读取本机 Agent 的订阅登录状态 |
+| `doNotTrack` | `true` | 关闭 magpie 匿名使用统计 |
+| `stateDir` | `~/.dsh/magpie-plugin` | 二进制、配置、web key 的存放目录 |
+
+## 说明与边界
+
+- 本插件是托管层：magpie 本体是 Go 单二进制，不做 JS 重写；协议翻译、账号池、路由组、隐私遮罩都是 magpie 自己的能力。
+- 已用 magpie 官方接线把 dsh 接到 magpie 的（路由名同为 `magpie`），二选一，不要同时启用。
+- 模型上下文窗口等元数据以网关 `/v1/models` 返回为准；网关没给的按 262144 兜底。
+- magpie 迭代很快，建议把 `magpieVersion` 锁定到验证过的 tag 再升级。
+
+## 许可证
+
+MIT。magpie 本体 © yetone，MIT 协议，本插件不包含 magpie 代码，运行时从官方 release 下载。
