@@ -21,7 +21,7 @@
 import { spawn } from 'node:child_process'
 import { request as httpRequest } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
-import { createWriteStream } from 'node:fs'
+import { createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import { homedir } from 'node:os'
@@ -32,7 +32,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.1.1'
+const PLUGIN_VERSION = '0.2.0'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -57,6 +57,7 @@ function normalizeConfig(raw = {}) {
     webPort: Number(get('webPort', 3430)) || 3430,
     webProxy: get('webProxy', true) !== false,
     webProxyPath: `/${String(get('webProxyPath', '/magpie')).replace(/^\/+|\/+$/g, '')}`,
+    webEmbedKey: get('webEmbedKey', true) !== false,
     isolateConfig: get('isolateConfig', true) !== false,
     noAccounts: get('noAccounts', true) !== false,
     doNotTrack: get('doNotTrack', true) !== false,
@@ -239,16 +240,17 @@ class MagpieSidecar {
     return destination
   }
 
-  async #webKey() {
+  webKey() {
+    if (this.cachedWebKey) return this.cachedWebKey
     const path = join(this.config.stateDir, 'web-key')
     try {
-      const existing = (await readFile(path, 'utf8')).trim()
-      if (existing.length >= 16) return existing
+      const existing = readFileSync(path, 'utf8').trim()
+      if (existing.length >= 16) return (this.cachedWebKey = existing)
     } catch { /* first run */ }
     const key = randomBytes(24).toString('hex')
-    await mkdir(this.config.stateDir, { recursive: true })
-    await writeFile(path, key, { mode: 0o600 })
-    return key
+    mkdirSync(this.config.stateDir, { recursive: true })
+    writeFileSync(path, key, { mode: 0o600 })
+    return (this.cachedWebKey = key)
   }
 
   async #spawn(binary) {
@@ -270,7 +272,7 @@ class MagpieSidecar {
     }
     const args = ['serve']
     if (config.web) {
-      env.MAGPIE_WEB_KEY = await this.#webKey()
+      env.MAGPIE_WEB_KEY = this.webKey()
       args.push(`--web=127.0.0.1:${config.webPort}`)
       this.log.info?.(`[dsh-magpie] management page: http://127.0.0.1:${config.webPort}/?k=${env.MAGPIE_WEB_KEY}`)
     }
@@ -671,6 +673,23 @@ export function apply(ctx, rawConfig) {
       )
       ctx.logger?.info?.(`[dsh-magpie] management page also at ${config.webProxyPath}/?k=<web-key> on this dsh origin (key in ${join(config.stateDir, 'web-key')})`)
     })
+    if (config.webEmbedKey && typeof ctx.on === 'function') {
+      // Hand the Settings page (client.js) the panel path + key through
+      // the boot page, so it opens signed in. Anyone who can load the
+      // dsh GUI page can read this key: protect GUI access itself, or
+      // set webEmbedKey: false and open the panel link manually.
+      ctx.on('webserver/index-inject', (table) => {
+        try {
+          table.push({
+            kind: 'global',
+            name: '__DSH_MAGPIE__',
+            value: { path: `${config.webProxyPath}/`, key: sidecar.webKey() },
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`[dsh-magpie] could not inject panel key: ${error.message}`)
+        }
+      })
+    }
   }
   ctx.effect(() => () => sidecar.dispose())
 }

@@ -19,6 +19,7 @@
         webPort: 3430
         webProxy: true                # proxy the page under this dsh origin
         webProxyPath: /magpie         # open <dsh origin>/magpie/?k=<web-key>
+        webEmbedKey: true             # Settings > Magpie page opens signed in
         isolateConfig: true           # magpie home/config under ~/.dsh/magpie-plugin
         noAccounts: true              # do not read agents' subscription sign-ins
         doNotTrack: true              # disable magpie anonymous usage stats

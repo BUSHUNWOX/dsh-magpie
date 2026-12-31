@@ -24,10 +24,13 @@ dsh plugin --profile web add dsh-magpie
 
 打开 magpie 管理页，在 Providers 里添加供应商/订阅、建路由组。回到 dsh，新会话的模型选择器里选 Magpie 下的模型即可。
 
-管理页有两种打开方式：
+管理页有三种打开方式：
 
-- **dsh 域名下（推荐，手机也能开）**：插件把管理页反向代理到 dsh 自己的地址下，打开 `https://<你的 dsh 地址>/magpie/?k=<key>`。key 在 `~/.dsh/magpie-plugin/web-key` 文件里（dsh 日志里也有完整链接）；第一次带 key 打开后 cookie 记住登录，之后直接开 `/magpie/`。
+- **dsh 设置里（推荐）**：插件在 dsh「设置」里加了一个 **Magpie** 页，内嵌管理面板，自动带 key 登录。云端 dsh 只监听本机、靠 App 远程连接用的，也能这样在手机上加渠道。
+- dsh 域名下：插件把管理页反向代理到 dsh 自己的地址下，打开 `https://<你的 dsh 地址>/magpie/?k=<key>`。key 在 `~/.dsh/magpie-plugin/web-key` 文件里（dsh 日志里也有完整链接）；第一次带 key 打开后 cookie 记住登录，之后直接开 `/magpie/`。
 - 本机直连：`http://127.0.0.1:3430/?k=<key>`。
+
+注意：设置页内嵌靠把 panel key 注入 dsh 启动页实现，能打开 dsh 界面的人就能读到这个 key。介意的话把 `webEmbedKey` 设为 `false`，改用带 key 的链接手动打开。
 
 magpie 本体始终只绑 `127.0.0.1`，代理路径仍要 magpie 自己的 key，没 key 返回 401；不要把 3430 端口直接暴露公网。
 
@@ -45,6 +48,7 @@ magpie 本体始终只绑 `127.0.0.1`，代理路径仍要 magpie 自己的 key�
 | `binaryPath` | 空 | 指定已有 magpie 二进制路径 |
 | `web` / `webPort` | `true` / `3430` | 是否同时提供 magpie 管理页（只绑 127.0.0.1） |
 | `webProxy` / `webProxyPath` | `true` / `/magpie` | 把管理页代理到 dsh 域名下，手机浏览器可开 |
+| `webEmbedKey` | `true` | 把 panel key 注入启动页，设置里的 Magpie 页免填 key |
 | `isolateConfig` | `true` | magpie 的 home/配置隔离在插件状态目录，不碰各 Agent 配置 |
 | `noAccounts` | `true` | 不读取本机 Agent 的订阅登录状态 |
 | `doNotTrack` | `true` | 关闭 magpie 匿名使用统计 |

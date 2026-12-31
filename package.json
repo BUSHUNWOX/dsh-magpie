@@ -4,7 +4,10 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
-    "manifestVersion": 1
+    "manifestVersion": 1,
+    "client": {
+      "platform": "web"
+    }
   },
   "engines": {
     "dsh": ">=0.2.0",
@@ -13,13 +16,17 @@
   "exports": {
     ".": "./index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./client": {
+      "default": "./client.js"
+    }
   },
   "files": [
     "index.js",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "client.js"
   ],
   "keywords": [
     "dsh",
@@ -37,5 +44,5 @@
     "test": "node --test test/mock.test.mjs"
   },
   "type": "module",
-  "version": "0.1.1"
+  "version": "0.2.0"
 }
