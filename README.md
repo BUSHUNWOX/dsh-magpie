@@ -26,7 +26,7 @@ dsh plugin --profile web add dsh-magpie
 
 管理页有三种打开方式：
 
-- **dsh 设置里（推荐）**：插件在 dsh「设置」里加了一个 **Magpie** 页，内嵌管理面板，自动带 key 登录。云端 dsh 只监听本机、靠 App 远程连接用的，也能这样在手机上加渠道。
+- **dsh 界面里（推荐）**：插件在 dsh「设置」里加了一个 **Magpie** 页，侧栏也有 Magpie 入口（整页内嵌管理面板），自动带 key 登录。云端 dsh 只监听本机、靠 App 远程连接用的，也能这样在手机上加渠道。DSH Go 里从「全部功能 › 插件 › Magpie」进（它对第三方设置页会退回「在网页版打开」，侧栏整页入口走 App 内网页岛）。
 - dsh 域名下：插件把管理页反向代理到 dsh 自己的地址下，打开 `https://<你的 dsh 地址>/magpie/?k=<key>`。key 在 `~/.dsh/magpie-plugin/web-key` 文件里（dsh 日志里也有完整链接）；第一次带 key 打开后 cookie 记住登录，之后直接开 `/magpie/`。
 - 本机直连：`http://127.0.0.1:3430/?k=<key>`。
 

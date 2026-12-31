@@ -32,7 +32,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.0'
+const PLUGIN_VERSION = '0.2.1'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
