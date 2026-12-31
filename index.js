@@ -19,6 +19,7 @@
  * @module dsh-magpie
  */
 import { spawn } from 'node:child_process'
+import { request as httpRequest } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -31,7 +32,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.1.0'
+const PLUGIN_VERSION = '0.1.1'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -54,6 +55,8 @@ function normalizeConfig(raw = {}) {
     binaryPath: String(get('binaryPath', '')),
     web: get('web', true) !== false,
     webPort: Number(get('webPort', 3430)) || 3430,
+    webProxy: get('webProxy', true) !== false,
+    webProxyPath: `/${String(get('webProxyPath', '/magpie')).replace(/^\/+|\/+$/g, '')}`,
     isolateConfig: get('isolateConfig', true) !== false,
     noAccounts: get('noAccounts', true) !== false,
     doNotTrack: get('doNotTrack', true) !== false,
@@ -575,6 +578,74 @@ class MagpieAdapter {
   }
 }
 
+/**
+ * Reverse-proxy the magpie management page under the dsh web origin
+ * (default `/magpie/`), so it opens from the same address as dsh
+ * itself — phone included — while magpie keeps listening on loopback
+ * only. Authentication stays magpie's own: the page still requires
+ * its `?k=<web-key>` link once, then its cookie (rewritten to the
+ * proxy path) carries the session.
+ */
+function webProxyHandler(config, sidecar, log) {
+  const prefix = config.webProxyPath
+  return async (req, res) => {
+    const url = new URL(req.url || '/', 'http://x')
+    if (url.pathname === prefix) {
+      res.writeHead(303, { location: `${prefix}/${url.search}` })
+      res.end()
+      return
+    }
+    const ready = await sidecar.ensure().catch(() => false)
+    if (!ready) {
+      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('magpie is still starting (first run downloads the binary); reload in a minute.')
+      return
+    }
+    const upstreamPath = (url.pathname.slice(prefix.length) || '/') + url.search
+    const headers = { ...req.headers, host: `127.0.0.1:${config.webPort}` }
+    delete headers.connection
+    delete headers['accept-encoding']
+    const upstream = httpRequest(
+      { host: '127.0.0.1', port: config.webPort, path: upstreamPath, method: req.method, headers },
+      (up) => {
+        const out = { ...up.headers }
+        if (typeof out.location === 'string' && out.location.startsWith('/')) {
+          out.location = prefix + out.location
+        }
+        if (out['set-cookie']) {
+          const cookies = Array.isArray(out['set-cookie']) ? out['set-cookie'] : [out['set-cookie']]
+          out['set-cookie'] = cookies.map((cookie) => cookie.replace(/;\s*Path=\/(?=[;\s]|$)/i, `; Path=${prefix}/`))
+        }
+        const type = String(out['content-type'] || '')
+        const rewrite = /(?:javascript|ecmascript|text\/html)/.test(type)
+        if (!rewrite) {
+          res.writeHead(up.statusCode || 502, out)
+          up.pipe(res)
+          return
+        }
+        const chunks = []
+        up.on('data', (chunk) => chunks.push(chunk))
+        up.on('end', () => {
+          // A few magpie scripts call absolute `/api/...`; make them
+          // relative so they stay under the proxy prefix.
+          const body = Buffer.concat(chunks).toString('utf8')
+            .replace(/(["'`])\/api\//g, '$1api/')
+          delete out['content-length']
+          delete out['content-encoding']
+          res.writeHead(up.statusCode || 502, out)
+          res.end(body)
+        })
+      },
+    )
+    upstream.on('error', (error) => {
+      log.warn?.(`[dsh-magpie] management page proxy failed: ${error.message}`)
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('magpie management page is not reachable yet; reload in a minute.')
+    })
+    req.pipe(upstream)
+  }
+}
+
 export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   const sidecar = new MagpieSidecar(ctx, config)
@@ -587,6 +658,19 @@ export function apply(ctx, rawConfig) {
   }
   if (config.autostart && isLoopback(config.gatewayUrl)) {
     sidecar.ensure().catch((error) => ctx.logger?.warn?.(`[dsh-magpie] sidecar start failed: ${error.message}`))
+  }
+  if (config.web && config.webProxy && isLoopback(config.gatewayUrl) && typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (webCtx) => {
+      webCtx.effect(
+        () => webCtx.webServer.register({
+          kind: 'prefix',
+          path: config.webProxyPath,
+          handler: webProxyHandler(config, sidecar, ctx.logger ?? console),
+        }),
+        'dsh-magpie: management page proxy',
+      )
+      ctx.logger?.info?.(`[dsh-magpie] management page also at ${config.webProxyPath}/?k=<web-key> on this dsh origin (key in ${join(config.stateDir, 'web-key')})`)
+    })
   }
   ctx.effect(() => () => sidecar.dispose())
 }
