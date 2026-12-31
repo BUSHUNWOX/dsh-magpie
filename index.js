@@ -32,7 +32,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.2'
+const PLUGIN_VERSION = '0.2.3'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -748,9 +748,28 @@ export function apply(ctx, rawConfig) {
           return rows.filter((row) => row && typeof row.id === 'string')
         } catch { return [] }
       }
+      let usageCache = { at: 0, lines: [] }
+      const readUsage = async () => {
+        if (Date.now() - usageCache.at < 60000) return usageCache.lines
+        try {
+          const binary = await cliBinary()
+          const result = await runCli(binary, ['usage', 'today'], 20000)
+          const text = tidy(result.stdout) || tidy(result.stderr)
+          usageCache = { at: Date.now(), lines: text.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 20) }
+        } catch { usageCache = { at: Date.now(), lines: [] } }
+        return usageCache.lines
+      }
+      const readGroups = async () => {
+        try {
+          const raw = JSON.parse(await readFile(providersFile, 'utf8'))
+          return Array.isArray(raw?.groups) ? raw.groups.filter((g) => g && typeof g.id === 'string') : []
+        } catch { return [] }
+      }
       const snapshot = async () => {
         const up = await sidecar.gatewayUp(2000).catch(() => false)
         const providers = await readProviders()
+        const groups = await readGroups()
+        const usage = await readUsage()
         const models = up ? await fetchModels() : []
         return {
           tone: panel.tone,
@@ -770,7 +789,15 @@ export function apply(ctx, rawConfig) {
           })),
           // Inputs keep their own drafts in the app; this only seeds the select.
           // The API key is deliberately absent: it never travels back to the app.
+          groups: groups.slice(0, 20).map((g) => ({
+            title: String(g.name || g.id),
+            subtitle: Array.isArray(g.members) ? g.members.map(String).join(', ') : '',
+            trailing: 'group/' + String(g.id),
+          })),
+          usage: usage.map((line) => ({ title: line })),
           form: { kind: 'deepseek', name: '', url: '', models: '' },
+          manage: { id: '', op: 'on', confirm: '' },
+          group: { name: '', models: '', routing: 'order' },
         }
       }
       const cliBinary = async () => {
@@ -789,7 +816,7 @@ export function apply(ctx, rawConfig) {
           APPDATA: cfgHome,
           LOCALAPPDATA: cfgHome,
           USERPROFILE: home,
-          MAGPIE_NO_ACCOUNTS: '1',
+          ...(config.noAccounts ? { MAGPIE_NO_ACCOUNTS: '1' } : {}),
           DO_NOT_TRACK: '1',
         }
       }
@@ -904,6 +931,80 @@ export function apply(ctx, rawConfig) {
               { label: '刷新', icon: 'refresh', action: 'refresh' },
             ],
           },
+          { type: 'text', text: '管理渠道（启用 / 停用 / 删除）' },
+          {
+            type: 'form',
+            submit: 'manageProvider',
+            submitLabel: '执行',
+            children: [
+              {
+                type: 'textField',
+                label: '供应商 id（见下方列表右侧）',
+                bind: 'data.manage.id',
+                placeholder: '例如 deepseek',
+                maxLength: 64,
+                required: true,
+              },
+              {
+                type: 'select',
+                label: '操作',
+                bind: 'data.manage.op',
+                options: [
+                  { label: '启用', value: 'on' },
+                  { label: '停用（保留配置，请求不再走它）', value: 'off' },
+                  { label: '删除渠道', value: 'rm' },
+                ],
+                required: true,
+              },
+              {
+                type: 'textField',
+                label: '删除时再填一遍 id 确认',
+                bind: 'data.manage.confirm',
+                maxLength: 64,
+              },
+            ],
+          },
+          { type: 'text', text: '建路由组' },
+          {
+            type: 'form',
+            submit: 'addGroup',
+            submitLabel: '创建路由组',
+            children: [
+              {
+                type: 'textField',
+                label: '路由组名称',
+                bind: 'data.group.name',
+                placeholder: '例如 daily-coding',
+                maxLength: 64,
+                required: true,
+              },
+              {
+                type: 'textField',
+                label: '成员模型（逗号分隔，provider/model）',
+                bind: 'data.group.models',
+                placeholder: 'deepseek/deepseek-flash,workbuddy/fast-model',
+                maxLength: 1000,
+                required: true,
+              },
+              {
+                type: 'select',
+                label: '路由方式',
+                bind: 'data.group.routing',
+                options: [
+                  { label: '按顺序（order）', value: 'order' },
+                  { label: '智能（smart）', value: 'smart' },
+                  { label: '按用量（usage）', value: 'usage' },
+                  { label: '轮换（rotate）', value: 'rotate' },
+                  { label: '节奏（pace）', value: 'pace' },
+                ],
+                required: true,
+              },
+            ],
+          },
+          { type: 'text', text: '今日用量' },
+          { type: 'list', items: { $: 'data.usage' } },
+          { type: 'text', text: '路由组' },
+          { type: 'list', items: { $: 'data.groups' } },
           { type: 'text', text: '已添加的供应商' },
           { type: 'list', items: { $: 'data.providers' } },
           { type: 'text', text: '可用模型（/v1/models）' },
@@ -986,7 +1087,88 @@ export function apply(ctx, rawConfig) {
             })()
             return { patch: { form: { key: '' } }, refresh: true, toast: `正在添加 ${label}…` }
           },
-          refresh: async () => ({ refresh: true, toast: 'Magpie 状态已刷新' }),
+          manageProvider: (_scope, event) => {
+            const values = event?.value?.values ?? {}
+            const pick = (n) => (typeof values[n] === 'string' ? values[n] : '').trim()
+            const id = pick('data.manage.id')
+            const op = pick('data.manage.op')
+            const confirm = pick('data.manage.confirm')
+            const fail = (message) => {
+              panel.tone = 'bad'
+              panel.status = message
+              return { refresh: true, toast: '操作失败' }
+            }
+            if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) return fail('请填写正确的供应商 id')
+            if (!['on', 'off', 'rm'].includes(op)) return fail('请选择操作')
+            if (op === 'rm' && confirm !== id) return fail('删除需在确认框再填一遍供应商 id')
+            const label = { on: '启用', off: '停用', rm: '删除' }[op]
+            panel.tone = 'info'
+            panel.status = `正在${label} ${id} …`
+            void (async () => {
+              try {
+                const binary = await cliBinary()
+                const result = await runCli(binary, ['provider', op, id])
+                const out = tidy(result.stdout)
+                const err = tidy(result.stderr)
+                if (result.code === 0) {
+                  panel.tone = 'good'
+                  panel.status = (out || err || `已${label} ${id}`).slice(0, 1500)
+                } else {
+                  panel.tone = 'bad'
+                  panel.status = (err || out || `magpie 退出码 ${result.code}`).slice(0, 4000)
+                }
+              } catch (error) {
+                panel.tone = 'bad'
+                panel.status = String(error?.message ?? error).slice(0, 4000)
+              }
+              usageCache = { at: 0, lines: [] }
+              push(await snapshot())
+            })()
+            return { patch: { manage: { confirm: '' } }, refresh: true, toast: `正在${label} ${id}…` }
+          },
+          addGroup: (_scope, event) => {
+            const values = event?.value?.values ?? {}
+            const pick = (n) => (typeof values[n] === 'string' ? values[n] : '').trim()
+            const name = pick('data.group.name')
+            const models = pick('data.group.models').split(/[\s,]+/).filter(Boolean)
+            const routing = pick('data.group.routing') || 'order'
+            const fail = (message) => {
+              panel.tone = 'bad'
+              panel.status = message
+              return { refresh: true, toast: '创建失败' }
+            }
+            if (!name || name.length > 64) return fail('请填写路由组名称')
+            if (!models.length || models.some((m) => !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(m))) {
+              return fail('成员模型需为 provider/model，逗号分隔')
+            }
+            if (!['order', 'smart', 'usage', 'rotate', 'pace'].includes(routing)) return fail('请选择路由方式')
+            panel.tone = 'info'
+            panel.status = `正在创建路由组 ${name} …`
+            void (async () => {
+              try {
+                const binary = await cliBinary()
+                const result = await runCli(binary, ['group', 'add', name, `models=${models.join(',')}`, `routing=${routing}`])
+                const out = tidy(result.stdout)
+                const err = tidy(result.stderr)
+                if (result.code === 0) {
+                  panel.tone = 'good'
+                  panel.status = (out || err || `已创建路由组 ${name}`).slice(0, 1500)
+                } else {
+                  panel.tone = 'bad'
+                  panel.status = (err || out || `magpie 退出码 ${result.code}`).slice(0, 4000)
+                }
+              } catch (error) {
+                panel.tone = 'bad'
+                panel.status = String(error?.message ?? error).slice(0, 4000)
+              }
+              push(await snapshot())
+            })()
+            return { refresh: true, toast: `正在创建路由组 ${name}…` }
+          },
+          refresh: async () => {
+            usageCache = { at: 0, lines: [] }
+            return { refresh: true, toast: 'Magpie 状态已刷新' }
+          },
         },
       })
     })
