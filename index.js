@@ -33,8 +33,30 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.7'
+const PLUGIN_VERSION = '0.2.8'
 const RELEASES_REPO = 'yetone/magpie-releases'
+
+/** Semver-ish compare for self-update: a release outranks its prereleases. */
+export function isNewerVersion(latest, current) {
+  const parse = (v) => {
+    const [core, pre = ''] = String(v).replace(/^v/, '').split('-', 2)
+    return { nums: core.split('.').map((n) => parseInt(n, 10) || 0), pre: pre ? pre.split('.') : null }
+  }
+  const a = parse(latest); const b = parse(current)
+  for (let i = 0; i < 3; i++) { if ((a.nums[i] || 0) !== (b.nums[i] || 0)) return (a.nums[i] || 0) > (b.nums[i] || 0) }
+  if (!a.pre && b.pre) return true
+  if (a.pre && !b.pre) return false
+  if (!a.pre && !b.pre) return false
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+    if (a.pre[i] === undefined) return false
+    if (b.pre[i] === undefined) return true
+    const na = /^\d+$/.test(a.pre[i]) ? Number(a.pre[i]) : null
+    const nb = /^\d+$/.test(b.pre[i]) ? Number(b.pre[i]) : null
+    if (na !== null && nb !== null) { if (na !== nb) return na > nb }
+    else if (a.pre[i] !== b.pre[i]) return a.pre[i] > b.pre[i]
+  }
+  return false
+}
 
 function unwrap(value) {
   if (value && typeof value === 'object' && typeof value.get === 'function') return value.get()
@@ -1475,13 +1497,7 @@ export function apply(ctx, rawConfig) {
                 const rel = await relRes.json()
                 const tag = String(rel.tag_name || '')
                 const latest = tag.replace(/^v/, '')
-                const newer = (a, b) => {
-                  const pa = a.split('.').map((n) => parseInt(n, 10) || 0)
-                  const pb = b.split('.').map((n) => parseInt(n, 10) || 0)
-                  for (let i = 0; i < 3; i++) { if (pa[i] !== pb[i]) return pa[i] > pb[i] }
-                  return false
-                }
-                if (!latest || !newer(latest, PLUGIN_VERSION)) {
+                if (!latest || !isNewerVersion(latest, PLUGIN_VERSION)) {
                   panel.tone = 'good'
                   panel.status = `已是最新版 v${PLUGIN_VERSION}`
                   push(await snapshot())
