@@ -28,14 +28,14 @@ dsh plugin --profile web add github:BUSHUNWOX/dsh-magpie
 
 管理页有三种打开方式：
 
-- **dsh 界面里（推荐）**：插件在 dsh「设置」里加了一个 **Magpie** 页，侧栏也有 Magpie 入口（整页内嵌管理面板），自动带 key 登录。云端 dsh 只监听本机、靠 App 远程连接用的，也能这样在手机上加渠道。
+- **dsh 界面里（推荐）**：插件在 dsh「设置」里加了一个 **Magpie** 页，侧栏也有 Magpie 入口（整页内嵌管理面板）。登录由插件代理在服务端代持（`webEmbedKey` 默认开）：key 和会话 Cookie 都不进浏览器，所以 WebView/中继丢 Cookie 时也不会卡在 Sign in 页。云端 dsh 只监听本机、靠 App 远程连接用的，也能这样在手机上加渠道。
 - **DSH Go 原生面板**：App 里「全部功能 › 插件 › Magpie」是原生管理面板（dshGo 协议，不走网页岛）：看网关状态、供应商、模型、路由组和今日用量；可直接添加渠道（16 个预设或自定义名称+接口地址）、启用/停用/删除渠道（删除需二次填 id 确认）、建路由组，宿主侧调 magpie CLI 写入隔离配置。注意协议没有密码输入组件，API Key 输入时屏幕上可见，提交后自动清空；完整管理页（订阅账号、路由组细调、请求重放）仍在 DSH 网页版。订阅账号登录默认开启（WorkBuddy 等可直接登录添加）；不想让 magpie 读取本机 Agent 登录状态时在插件配置里设 `noAccounts: true` 并重启。面板里有「检查并更新插件」按钮：从 GitHub Release 查新版、备份旧版后覆盖更新，重启 dsh 生效（tgz/Git 安装官方管理器不给更新，用这个代替卸载重装）。
-- dsh 域名下：插件把管理页反向代理到 dsh 自己的地址下，打开 `https://<你的 dsh 地址>/magpie/?k=<key>`。key 在 `~/.dsh/magpie-plugin/web-key` 文件里（dsh 日志里也有完整链接）；第一次带 key 打开后 cookie 记住登录，之后直接开 `/magpie/`。
-- 本机直连：`http://127.0.0.1:3430/?k=<key>`。
+- dsh 域名下：插件把管理页反向代理到 dsh 自己的地址下，直接打开 `https://<你的 dsh 地址>/magpie/`（服务端代持登录，不用带 key）。
+- 本机直连：`http://127.0.0.1:3430/?k=<key>`，key 在 `~/.dsh/magpie-plugin/web-key` 文件里。
 
-注意：设置页内嵌靠把 panel key 注入 dsh 启动页实现，能打开 dsh 界面的人就能读到这个 key。介意的话把 `webEmbedKey` 设为 `false`，改用带 key 的链接手动打开。
+注意信任边界：服务端代持登录意味着**能打开这个 dsh 路由的人就能打开 magpie 管理页**，它依赖 dsh 路由自身的鉴权。如果你的 dsh 网页是无鉴权暴露的，把 `webEmbedKey` 设为 `false`，管理页会回到 magpie 自己的 Sign in 表单，手动粘贴 `web-key` 文件里的 key 登录。
 
-magpie 本体始终只绑 `127.0.0.1`，代理路径仍要 magpie 自己的 key，没 key 返回 401；不要把 3430 端口直接暴露公网。
+magpie 本体始终只绑 `127.0.0.1`；不要把 3430 端口直接暴露公网。
 
 ## 配置项
 
@@ -44,14 +44,15 @@ magpie 本体始终只绑 `127.0.0.1`，代理路径仍要 magpie 自己的 key�
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `gatewayUrl` | `http://127.0.0.1:3425` | 网关地址；远程 URL = 连接器模式，不启动本地进程 |
-| `apiKey` | `magpie-dsh` 或 `MAGPIE_GATEWAY_KEY` 环境变量 | 网关 key；远程模式填 magpie 的 gateway key |
+| `apiKey` | `magpie`（magpie 本机 loopback 本地 token）或 `MAGPIE_GATEWAY_KEY` 环境变量 | 网关 key；远程模式必须填 magpie 后台生成的 gateway key，本地 token 只对本机回环有效 |
+| `registerProvider` | `true` | 设为 `false` 时不注册自动的 Magpie provider（已手动配渠道、嫌重复时用）；面板和网关托管照常 |
 | `autostart` | `true` | 网关没在跑时启动 `magpie serve` |
 | `autoDownload` | `true` | 缺二进制时自动下载官方终端版（校验 SHA-256） |
 | `magpieVersion` | `latest` | 或锁定 tag，如 `v0.1.8100` |
 | `binaryPath` | 空 | 指定已有 magpie 二进制路径 |
 | `web` / `webPort` | `true` / `3430` | 是否同时提供 magpie 管理页（只绑 127.0.0.1） |
 | `webProxy` / `webProxyPath` | `true` / `/magpie` | 把管理页代理到 dsh 域名下，手机浏览器可开 |
-| `webEmbedKey` | `true` | 把 panel key 注入启动页，设置里的 Magpie 页免填 key |
+| `webEmbedKey` | `true` | 代理服务端代持 magpie 登录，key 不进浏览器；`false` 时手动 Sign in（配置名沿用旧版） |
 | `isolateConfig` | `true` | magpie 的 home/配置隔离在插件状态目录，不碰各 Agent 配置 |
 | `noAccounts` | `false` | 设为 `true` 时不读取本机 Agent 的订阅登录状态 |
 | `doNotTrack` | `true` | 关闭 magpie 匿名使用统计 |

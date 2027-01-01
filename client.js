@@ -7,8 +7,11 @@
  *     island (third-party settings sections fall back to "open in web"
  *     there).
  * The panel itself is proxied by the host half under the dsh origin
- * (default `/magpie/`); the host injects `__DSH_MAGPIE__`
- * ({ path, key }) into the boot page so it opens signed in.
+ * (default `/magpie/`); the host injects `__DSH_MAGPIE__` ({ path })
+ * into the boot page. Sign-in is handled server-side by the proxy
+ * (webEmbedKey), so no key is ever put in the iframe URL — a `?k=`
+ * link plus a browser-kept cookie is exactly what some WebViews and
+ * relays drop, leaving the panel stuck on magpie's Sign in page.
  * Hand-written module-loader bundle, no build step.
  */
 window.__ModuleLoader__.load({
@@ -20,8 +23,9 @@ window.__ModuleLoader__.load({
 
     function panelSrc() {
       var cfg = globalThis.__DSH_MAGPIE__ || {}
-      var path = String(cfg.path || '/magpie/').replace(/^\/+/, '')
-      return path + (cfg.key ? '?k=' + encodeURIComponent(cfg.key) : '')
+      // Path only, never a key: the host proxy signs in server-side
+      // (or, with webEmbedKey off, magpie shows its Sign in form).
+      return String(cfg.path || '/magpie/').replace(/^\/+/, '')
     }
 
     function MagpieFrame(height) {

@@ -33,7 +33,7 @@ import { Readable } from 'node:stream'
 export const name = 'magpie'
 export const inject = ['llm']
 
-const PLUGIN_VERSION = '0.2.6'
+const PLUGIN_VERSION = '0.2.7'
 const RELEASES_REPO = 'yetone/magpie-releases'
 
 function unwrap(value) {
@@ -49,7 +49,7 @@ function normalizeConfig(raw = {}) {
   const gatewayUrl = String(get('gatewayUrl', 'http://127.0.0.1:3425')).replace(/\/+$/, '')
   return {
     gatewayUrl,
-    apiKey: String(get('apiKey', process.env.MAGPIE_GATEWAY_KEY || 'magpie-dsh')),
+    apiKey: String(get('apiKey', process.env.MAGPIE_GATEWAY_KEY || 'magpie')),
     autostart: get('autostart', true) !== false,
     autoDownload: get('autoDownload', true) !== false,
     magpieVersion: String(get('magpieVersion', 'latest')),
@@ -58,13 +58,27 @@ function normalizeConfig(raw = {}) {
     webPort: Number(get('webPort', 3430)) || 3430,
     webProxy: get('webProxy', true) !== false,
     webProxyPath: `/${String(get('webProxyPath', '/magpie')).replace(/^\/+|\/+$/g, '')}`,
+    // Name kept for config compatibility. true (default) = the proxy
+    // signs in to magpie server-side and the web key never reaches the
+    // browser; false = no auto sign-in, the page shows magpie's own
+    // Sign in form and the user pastes the key manually.
     webEmbedKey: get('webEmbedKey', true) !== false,
+    // false = do not register the automatic `magpie` provider (e.g.
+    // when the gateway is already wired as a manual model channel and
+    // the duplicate entry is unwanted). The panel/sidecar still run.
+    registerProvider: get('registerProvider', true) !== false,
     isolateConfig: get('isolateConfig', true) !== false,
     noAccounts: get('noAccounts', false) === true,
     doNotTrack: get('doNotTrack', true) !== false,
     stateDir: String(get('stateDir', join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'magpie-plugin'))),
     startTimeoutMs: Number(get('startTimeoutMs', 180000)) || 180000,
   }
+}
+
+/** Remove a secret value from text that may be logged or surfaced. */
+function scrubSecret(text, secret) {
+  const out = String(text ?? '')
+  return secret && secret.length >= 3 ? out.split(secret).join('***') : out
 }
 
 function isLoopback(url) {
@@ -112,6 +126,8 @@ class MagpieSidecar {
     this.disposed = false
     this.restarts = 0
     this.readyPromise = null
+    this.webSession = '' // cached "name=value; ..." for the magpie web UI
+    this.webSessionPromise = null
     this.log = ctx.logger ?? console
   }
 
@@ -254,6 +270,95 @@ class MagpieSidecar {
     return (this.cachedWebKey = key)
   }
 
+  /** Merge `set-cookie` values into the cached web session. Cookie
+   * names are taken from upstream as-is (never assumed). Returns the
+   * cached Cookie header value. */
+  absorbWebCookies(setCookie) {
+    const jar = new Map()
+    for (const pair of this.webSession.split(';')) {
+      const eq = pair.indexOf('=')
+      if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim())
+    }
+    const values = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : []
+    for (const value of values) {
+      const first = String(value).split(';', 1)[0]
+      const eq = first.indexOf('=')
+      if (eq <= 0) continue
+      const name = first.slice(0, eq).trim()
+      const val = first.slice(eq + 1).trim()
+      if (!name) continue
+      if (!val || /;\s*max-age=0(?:;|$)/i.test(String(value))) jar.delete(name)
+      else jar.set(name, val)
+    }
+    this.webSession = [...jar.entries()].map(([n, v]) => `${n}=${v}`).join('; ')
+    return this.webSession
+  }
+
+  /** Drop the cached session, but only if it is still the one the
+   * caller used (a concurrent refresh may already have replaced it). */
+  invalidateWebSession(used) {
+    if (!used || this.webSession === used) this.webSession = ''
+  }
+
+  /**
+   * Server-side magpie web sign-in: exchange the web key for a session
+   * cookie directly with the loopback magpie web server and cache it.
+   * The browser/WebView never sees the key or the cookie, so cookie
+   * policies that drop SameSite cookies across redirects/iframes (the
+   * "stuck on Sign in" failure) cannot break the panel. Single-flight.
+   */
+  webSessionCookie(forceRefresh = false) {
+    if (this.webSession && !forceRefresh) return Promise.resolve(this.webSession)
+    if (!this.webSessionPromise) {
+      this.webSessionPromise = this.#exchangeWebSession()
+        .catch((error) => {
+          this.log.warn?.(`[dsh-magpie] magpie web sign-in exchange failed: ${error.message}`)
+          return ''
+        })
+        .finally(() => { this.webSessionPromise = null })
+    }
+    return this.webSessionPromise
+  }
+
+  async #exchangeWebSession() {
+    let path = `/?k=${encodeURIComponent(this.webKey())}`
+    for (let hop = 0; hop < 4; hop++) {
+      const { status, headers } = await new Promise((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: this.config.webPort,
+            path,
+            method: 'GET',
+            headers: {
+              host: `127.0.0.1:${this.config.webPort}`,
+              ...(this.webSession ? { cookie: this.webSession } : {}),
+            },
+          },
+          (res) => {
+            res.resume()
+            res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers }))
+            res.on('error', reject)
+          },
+        )
+        req.on('error', reject)
+        req.end()
+      })
+      if (headers['set-cookie']) this.absorbWebCookies(headers['set-cookie'])
+      const location = headers.location
+      if (status >= 300 && status < 400 && typeof location === 'string' && location) {
+        // Follow the sign-in redirect once or twice; the session cookie
+        // usually arrives on the first hop, but do not assume that.
+        const next = new URL(location, `http://127.0.0.1:${this.config.webPort}`)
+        if (next.hostname !== '127.0.0.1' && next.hostname !== 'localhost') break
+        path = next.pathname + next.search
+        continue
+      }
+      break
+    }
+    return this.webSession
+  }
+
   async #spawn(binary) {
     if (this.child) return
     const { config } = this
@@ -275,7 +380,7 @@ class MagpieSidecar {
     if (config.web) {
       env.MAGPIE_WEB_KEY = this.webKey()
       args.push(`--web=127.0.0.1:${config.webPort}`)
-      this.log.info?.(`[dsh-magpie] management page: http://127.0.0.1:${config.webPort}/?k=${env.MAGPIE_WEB_KEY}`)
+      this.log.info?.(`[dsh-magpie] management page on 127.0.0.1:${config.webPort} (web key in ${join(config.stateDir, 'web-key')})`)
     }
     const child = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     this.child = child
@@ -372,6 +477,32 @@ async function imageDataUrl(ctx, block, signal) {
   }
 }
 
+
+function reasoningInfo(row) {
+  if (!row) return undefined
+  const raw = []
+  for (const list of [row.supported_reasoning_levels, row.reasoning_levels, row.efforts]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      const id = typeof item === 'string' ? item : item?.effort || item?.id || item?.name
+      if (typeof id === 'string' && id && !raw.includes(id)) raw.push(id)
+    }
+    if (raw.length) break
+  }
+  if (!raw.length && row.reasoning) raw.push('low', 'medium', 'high')
+  if (!raw.length) return undefined
+  return { efforts: raw.map((id) => ({ id, name: id })) }
+}
+
+function inputModalities(row) {
+  const raw = row?.input_modalities || row?.modalities
+  if (Array.isArray(raw)) {
+    const modes = raw.filter((m) => m === 'text' || m === 'image')
+    if (modes.length) return modes.includes('text') ? modes : ['text', ...modes]
+  }
+  return ['text', 'image']
+}
+
 class MagpieAdapter {
   constructor(ctx, config, sidecar) {
     this.ctx = ctx
@@ -389,12 +520,40 @@ class MagpieAdapter {
     return undefined
   }
 
+  // Defaults mirroring the host LlmAdapter base class. This adapter is a
+  // plain class (zero-dependency bundle, no dsh-llm import), so it must
+  // provide every method newer dsh runtimes call on registrations —
+  // prepareCall missing here is what made every automatic-provider call
+  // fail instantly with "adapter.prepareCall is not a function".
+  imageRequestPricing() {
+    return undefined
+  }
+
+  imageRequestTarget(_provider, _model, image) {
+    return {
+      width: image.width,
+      height: image.height,
+      maxImageBytes: image.bytes,
+      imageTargetBytes: image.bytes,
+    }
+  }
+
+  async prepareCall(provider, model, signal) {
+    return {
+      model: await this.resolveModel(provider, model, signal),
+      stream: (options) => this.stream(options),
+    }
+  }
+
   async #fetchCatalog(signal) {
     const res = await fetch(`${this.config.gatewayUrl}/v1/models`, {
       headers: this.sidecar.headers(),
       signal,
     })
-    if (!res.ok) throw new Error(`magpie /v1/models answered HTTP ${res.status}`)
+    if (!res.ok) {
+      const detail = scrubSecret(await res.text().catch(() => ''), this.config.apiKey).slice(0, 500)
+      throw new Error(`magpie /v1/models answered HTTP ${res.status}${detail ? `: ${detail}` : ''}`)
+    }
     const body = await res.json()
     const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : []
     this.catalog = rows.filter((row) => row && typeof row.id === 'string')
@@ -418,27 +577,27 @@ class MagpieAdapter {
       provider,
       id: row.id,
       name: row.name || row.display_name || row.id,
-      inputModalities: Array.isArray(row.input_modalities) && row.input_modalities.includes('image')
-        ? ['text', 'image']
-        : ['text', 'image'],
+      inputModalities: inputModalities(row),
     }))
   }
 
-  async resolveModel(provider, model) {
+  async resolveModel(provider, model, signal) {
     let row = this.catalog.find((entry) => entry.id === model)
     if (!row && Date.now() - this.catalogAt > 30000) {
       try {
-        if (await this.sidecar.ensure()) row = (await this.#fetchCatalog(AbortSignal.timeout(10000))).find((entry) => entry.id === model)
+        if (await this.sidecar.ensure()) row = (await this.#fetchCatalog(signal || AbortSignal.timeout(10000))).find((entry) => entry.id === model)
       } catch { /* fall through to defaults */ }
     }
-    const contextWindow = row?.context_length || row?.contextWindow || row?.max_context_tokens || 262144
+    const contextWindow = row?.context_window || row?.context_length || row?.contextWindow || row?.max_context_tokens || 262144
     const resolved = {
       provider,
       id: model,
-      name: row?.name || row?.display_name || model,
-      inputModalities: ['text', 'image'],
+      name: row?.display_name || row?.name || model,
+      inputModalities: inputModalities(row),
       context: { contextWindow },
     }
+    const reasoning = reasoningInfo(row)
+    if (reasoning) resolved.reasoning = reasoning
     const maxTokens = row?.max_output_tokens || row?.maxTokens
     if (maxTokens) resolved.defaultMaxTokens = maxTokens
     return resolved
@@ -476,8 +635,31 @@ class MagpieAdapter {
       signal: options.signal,
     })
     if (!res.ok || !res.body) {
-      const detail = await res.text().catch(() => '')
-      throw new Error(`magpie gateway answered HTTP ${res.status}: ${detail.slice(0, 500)}`)
+      const detail = scrubSecret(await res.text().catch(() => ''), this.config.apiKey).slice(0, 500)
+      const message = `magpie gateway answered HTTP ${res.status} for model "${options.model}"${detail ? `: ${detail}` : ''}`
+      this.ctx.logger?.warn?.(`[dsh-magpie] ${message}`)
+      throw new Error(message)
+    }
+    // Some gateway paths answer a plain JSON error (or completion)
+    // instead of an SSE stream even when stream:true was requested.
+    // Surface that instead of yielding an empty, unexplained turn.
+    const contentType = String(res.headers.get('content-type') || '')
+    if (contentType.includes('application/json')) {
+      const payload = await res.json().catch(() => null)
+      const upstreamError = payload?.error?.message || payload?.error || payload?.message
+      if (upstreamError) {
+        const message = `magpie gateway error for model "${options.model}": ${scrubSecret(upstreamError, this.config.apiKey).slice(0, 500)}`
+        this.ctx.logger?.warn?.(`[dsh-magpie] ${message}`)
+        throw new Error(message)
+      }
+      const text = payload?.choices?.[0]?.message?.content || ''
+      if (text) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
     }
 
     const blocks = new Map() // key -> {index, type, text, id, name, arguments}
@@ -494,7 +676,14 @@ class MagpieAdapter {
     let finishReason = 'stop'
     let usage = null
 
+    const apiKey = this.config.apiKey
     const handle = function* (chunk) {
+      if (chunk.error) {
+        const upstreamError = chunk.error?.message || chunk.error
+        throw new Error(
+          `magpie gateway error for model "${options.model}": ${scrubSecret(upstreamError, apiKey).slice(0, 500)}`,
+        )
+      }
       const choice = chunk.choices?.[0]
       if (chunk.usage) {
         usage = {
@@ -585,16 +774,33 @@ class MagpieAdapter {
  * Reverse-proxy the magpie management page under the dsh web origin
  * (default `/magpie/`), so it opens from the same address as dsh
  * itself — phone included — while magpie keeps listening on loopback
- * only. Authentication stays magpie's own: the page still requires
- * its `?k=<web-key>` link once, then its cookie (rewritten to the
- * proxy path) carries the session.
+ * only.
+ *
+ * Auto sign-in (webEmbedKey, default on): the proxy holds the magpie
+ * web session server-side (see MagpieSidecar.webSessionCookie) and
+ * injects it into upstream requests. The browser never receives the
+ * web key or the session cookie, and browser cookies (including any
+ * dsh session cookie) are never forwarded to magpie. This removes
+ * the dependence on the browser/WebView keeping a SameSite cookie
+ * across the sign-in redirect and iframe, which is what left the
+ * panel stuck on magpie's Sign in page behind some relays/WebViews.
+ * Note the trust boundary this creates: anyone who can reach this
+ * dsh route can open the magpie panel, so it relies on dsh's own
+ * route authentication. Set webEmbedKey: false to disable it.
+ *
+ * Manual mode (webEmbedKey: false): no server-side sign-in. The page
+ * shows magpie's Sign in form; only magpie's own cookies (names
+ * starting with `magpie_`) are forwarded upstream, never dsh cookies.
  */
 function webProxyHandler(config, sidecar, log) {
   const prefix = config.webProxyPath
+  const autoLogin = config.webEmbedKey
   return async (req, res) => {
     const url = new URL(req.url || '/', 'http://x')
+    if (autoLogin) url.searchParams.delete('k')
     if (url.pathname === prefix) {
-      res.writeHead(303, { location: `${prefix}/${url.search}` })
+      const search = url.searchParams.toString()
+      res.writeHead(303, { location: `${prefix}/${search ? `?${search}` : ''}` })
       res.end()
       return
     }
@@ -604,48 +810,111 @@ function webProxyHandler(config, sidecar, log) {
       res.end('magpie is still starting (first run downloads the binary); reload in a minute.')
       return
     }
-    const upstreamPath = (url.pathname.slice(prefix.length) || '/') + url.search
-    const headers = { ...req.headers, host: `127.0.0.1:${config.webPort}` }
-    delete headers.connection
-    delete headers['accept-encoding']
-    const upstream = httpRequest(
-      { host: '127.0.0.1', port: config.webPort, path: upstreamPath, method: req.method, headers },
-      (up) => {
-        const out = { ...up.headers }
-        if (typeof out.location === 'string' && out.location.startsWith('/')) {
-          out.location = prefix + out.location
+    // Buffer the body so a 401 can be retried once with a refreshed
+    // session. Management-page requests are small (JSON/form posts).
+    const chunks = []
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    const body = Buffer.concat(chunks)
+    const search = url.searchParams.toString()
+    const upstreamPath = (url.pathname.slice(prefix.length) || '/') + (search ? `?${search}` : '')
+
+    const browserMagpieCookies = () => String(req.headers.cookie || '')
+      .split(';')
+      .map((pair) => pair.trim())
+      .filter((pair) => /^magpie_[^=]*=/.test(pair))
+      .join('; ')
+
+    const attempt = (sessionCookie, retried) => new Promise((resolve) => {
+      const headers = { ...req.headers, host: `127.0.0.1:${config.webPort}` }
+      delete headers.connection
+      delete headers['accept-encoding']
+      delete headers['transfer-encoding']
+      // Never forward browser credentials to magpie: dsh session
+      // cookies and any Authorization header stay on this side.
+      delete headers.cookie
+      delete headers.authorization
+      const cookie = autoLogin ? sessionCookie : browserMagpieCookies()
+      if (cookie) headers.cookie = cookie
+      if (body.length || !['GET', 'HEAD'].includes(req.method || 'GET')) {
+        headers['content-length'] = String(body.length)
+      } else {
+        delete headers['content-length']
+      }
+      const upstream = httpRequest(
+        { host: '127.0.0.1', port: config.webPort, path: upstreamPath, method: req.method, headers },
+        (up) => {
+          if (autoLogin && up.statusCode === 401 && !retried) {
+            // Session expired or was never accepted: drop it, exchange
+            // a fresh one and replay the request exactly once.
+            up.resume()
+            up.on('end', async () => {
+              sidecar.invalidateWebSession(sessionCookie)
+              const fresh = await sidecar.webSessionCookie(true)
+              resolve(await attempt(fresh, true))
+            })
+            up.on('error', () => resolve(false))
+            return
+          }
+          const out = { ...up.headers }
+          if (typeof out.location === 'string' && out.location.startsWith('/')) {
+            let location = prefix + out.location
+            if (autoLogin) {
+              const parsed = new URL(location, 'http://x')
+              parsed.searchParams.delete('k')
+              const rest = parsed.searchParams.toString()
+              location = parsed.pathname + (rest ? `?${rest}` : '')
+            }
+            out.location = location
+          }
+          if (out['set-cookie']) {
+            if (autoLogin) {
+              // Keep any rotated session server-side; the browser
+              // does not need (and must not depend on) this cookie.
+              sidecar.absorbWebCookies(out['set-cookie'])
+              delete out['set-cookie']
+            } else {
+              const cookies = Array.isArray(out['set-cookie']) ? out['set-cookie'] : [out['set-cookie']]
+              out['set-cookie'] = cookies.map((cookie) => cookie.replace(/;\s*Path=\/(?=[;\s]|$)/i, `; Path=${prefix}/`))
+            }
+          }
+          const type = String(out['content-type'] || '')
+          const rewrite = /(?:javascript|ecmascript|text\/html)/.test(type)
+          if (!rewrite) {
+            res.writeHead(up.statusCode || 502, out)
+            up.pipe(res)
+            up.on('end', () => resolve(true))
+            up.on('error', () => resolve(false))
+            return
+          }
+          const parts = []
+          up.on('data', (chunk) => parts.push(chunk))
+          up.on('end', () => {
+            // A few magpie scripts call absolute `/api/...`; make them
+            // relative so they stay under the proxy prefix.
+            const text = Buffer.concat(parts).toString('utf8')
+              .replace(/(["'`])\/api\//g, '$1api/')
+            delete out['content-length']
+            delete out['content-encoding']
+            res.writeHead(up.statusCode || 502, out)
+            res.end(text)
+            resolve(true)
+          })
+          up.on('error', () => resolve(false))
+        },
+      )
+      upstream.on('error', (error) => {
+        log.warn?.(`[dsh-magpie] management page proxy failed: ${error.message}`)
+        if (!res.headersSent) {
+          res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('magpie management page is not reachable yet; reload in a minute.')
         }
-        if (out['set-cookie']) {
-          const cookies = Array.isArray(out['set-cookie']) ? out['set-cookie'] : [out['set-cookie']]
-          out['set-cookie'] = cookies.map((cookie) => cookie.replace(/;\s*Path=\/(?=[;\s]|$)/i, `; Path=${prefix}/`))
-        }
-        const type = String(out['content-type'] || '')
-        const rewrite = /(?:javascript|ecmascript|text\/html)/.test(type)
-        if (!rewrite) {
-          res.writeHead(up.statusCode || 502, out)
-          up.pipe(res)
-          return
-        }
-        const chunks = []
-        up.on('data', (chunk) => chunks.push(chunk))
-        up.on('end', () => {
-          // A few magpie scripts call absolute `/api/...`; make them
-          // relative so they stay under the proxy prefix.
-          const body = Buffer.concat(chunks).toString('utf8')
-            .replace(/(["'`])\/api\//g, '$1api/')
-          delete out['content-length']
-          delete out['content-encoding']
-          res.writeHead(up.statusCode || 502, out)
-          res.end(body)
-        })
-      },
-    )
-    upstream.on('error', (error) => {
-      log.warn?.(`[dsh-magpie] management page proxy failed: ${error.message}`)
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end('magpie management page is not reachable yet; reload in a minute.')
+        resolve(false)
+      })
+      upstream.end(body)
     })
-    req.pipe(upstream)
+
+    const session = autoLogin ? await sidecar.webSessionCookie() : ''
+    await attempt(session, false)
   }
 }
 
@@ -653,11 +922,15 @@ export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   const sidecar = new MagpieSidecar(ctx, config)
   const adapter = new MagpieAdapter(ctx, config, sidecar)
-  try {
-    ctx.llm.registerAdapter(['magpie'], adapter)
-    ctx.logger?.info?.(`[dsh-magpie] provider "magpie" registered (gateway ${config.gatewayUrl})`)
-  } catch (error) {
-    ctx.logger?.warn?.(`[dsh-magpie] could not register provider "magpie" (already wired?): ${error.message}`)
+  if (config.registerProvider) {
+    try {
+      ctx.llm.registerAdapter(['magpie'], adapter)
+      ctx.logger?.info?.(`[dsh-magpie] provider "magpie" registered (gateway ${config.gatewayUrl})`)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-magpie] could not register provider "magpie" (already wired?): ${error.message}`)
+    }
+  } else {
+    ctx.logger?.info?.('[dsh-magpie] registerProvider is off; automatic "magpie" provider not registered')
   }
   if (config.autostart && isLoopback(config.gatewayUrl)) {
     sidecar.ensure().catch((error) => ctx.logger?.warn?.(`[dsh-magpie] sidecar start failed: ${error.message}`))
@@ -672,22 +945,25 @@ export function apply(ctx, rawConfig) {
         }),
         'dsh-magpie: management page proxy',
       )
-      ctx.logger?.info?.(`[dsh-magpie] management page also at ${config.webProxyPath}/?k=<web-key> on this dsh origin (key in ${join(config.stateDir, 'web-key')})`)
+      ctx.logger?.info?.(
+        `[dsh-magpie] management page also at ${config.webProxyPath}/ on this dsh origin `
+        + `(${config.webEmbedKey ? 'server-side auto sign-in' : 'manual sign-in'}; web key in ${join(config.stateDir, 'web-key')})`,
+      )
     })
-    if (config.webEmbedKey && typeof ctx.on === 'function') {
-      // Hand the Settings page (client.js) the panel path + key through
-      // the boot page, so it opens signed in. Anyone who can load the
-      // dsh GUI page can read this key: protect GUI access itself, or
-      // set webEmbedKey: false and open the panel link manually.
+    if (typeof ctx.on === 'function') {
+      // Hand the Settings page (client.js) only the panel path. The
+      // web key stays server-side: with webEmbedKey on, the proxy
+      // signs in itself; with it off, the user pastes the key into
+      // magpie's Sign in form. No secret reaches the boot page.
       ctx.on('webserver/index-inject', (table) => {
         try {
           table.push({
             kind: 'global',
             name: '__DSH_MAGPIE__',
-            value: { path: `${config.webProxyPath}/`, key: sidecar.webKey() },
+            value: { path: `${config.webProxyPath}/`, autoLogin: config.webEmbedKey },
           })
         } catch (error) {
-          ctx.logger?.warn?.(`[dsh-magpie] could not inject panel key: ${error.message}`)
+          ctx.logger?.warn?.(`[dsh-magpie] could not inject panel path: ${error.message}`)
         }
       })
     }
