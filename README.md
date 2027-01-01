@@ -6,11 +6,13 @@
 
 ## 安装
 
-在 dsh 插件页「添加插件」里输入 GitHub 仓库地址或 npm 包名 `dsh-magpie`，安装并启用。命令行等价：
+在 dsh 插件页「添加插件」里输入 GitHub 仓库地址 `BUSHUNWOX/dsh-magpie`，安装并启用。命令行等价：
 
 ```sh
-dsh plugin --profile web add dsh-magpie
+dsh plugin --profile web add github:BUSHUNWOX/dsh-magpie
 ```
+
+注意：不要用裸包名 `dsh-magpie` 安装——npm 上的同名包是其他作者占名的占位包，与本插件无关；本插件尚未发布到 npm。
 
 首次启用时插件会：
 
